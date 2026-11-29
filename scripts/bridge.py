@@ -26,6 +26,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -35,7 +36,10 @@ RUNS = Path.home() / ".cache" / "agent-bridge" / "runs"
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".remember"}
 MAX_FILES = 50000
 MAX_DIFF_CHARS = 60000
-HASH_MAX_BYTES = 5 * 1024 * 1024
+
+# The bridge's own git calls ignore user and system git config, so a config
+# planted outside the repository cannot change what they do.
+GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 
 # Set from command-line flags in main().
 TRUST_WORKSPACE = False
@@ -171,15 +175,18 @@ def _binary(name):
 
 # --------------------------------------------------------------------------
 def _file_id(path):
-    """Content hash for normal files; size and mtime for very large ones."""
+    """Content hash of a regular file. Never opens FIFOs, sockets or devices."""
     try:
         st = os.lstat(path)
-        if os.path.islink(path):
+        if stat.S_ISLNK(st.st_mode):
             return ("link", os.readlink(path))
-        if st.st_size > HASH_MAX_BYTES:
-            return ("big", st.st_size, st.st_mtime_ns)
+        if not stat.S_ISREG(st.st_mode):
+            return ("special", stat.S_IFMT(st.st_mode))
+        h = hashlib.sha256()
         with open(path, "rb") as fh:
-            return ("sha256", hashlib.sha256(fh.read()).hexdigest(), st.st_mode & 0o777)
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return ("sha256", h.hexdigest(), st.st_mode & 0o777)
     except OSError:
         return ("unreadable",)
 
@@ -188,7 +195,7 @@ def git_dirs(root):
     """Absolute git directories for root (the worktree's own and the shared one)."""
     out = set()
     for flag in ("--absolute-git-dir", "--git-common-dir"):
-        r = subprocess.run(["git", "-C", str(root), "rev-parse", flag], capture_output=True, text=True)
+        r = git(root, "rev-parse", flag)
         if r.returncode == 0 and r.stdout.strip():
             out.add(os.path.realpath(os.path.join(str(root), r.stdout.strip())))
     return sorted(out)
@@ -206,13 +213,21 @@ def fingerprint(root):
             if len(entries) >= MAX_FILES:
                 return entries, True
     for gd in git_dirs(root):
-        sensitive = [os.path.join(gd, "config")]
-        hooks = os.path.join(gd, "hooks")
-        if os.path.isdir(hooks):
-            sensitive += [os.path.join(hooks, f) for f in sorted(os.listdir(hooks))]
+        sensitive = [os.path.join(gd, f) for f in ("config", "config.worktree", "packed-refs")]
+        for sub in ("hooks", "info"):
+            d = os.path.join(gd, sub)
+            if os.path.isdir(d):
+                sensitive += [os.path.join(d, f) for f in sorted(os.listdir(d))]
         for p in sensitive:
-            if os.path.isfile(p) or os.path.islink(p):
+            if os.path.lexists(p):
                 entries["<git>" + p] = _file_id(p)
+    # Where HEAD and every ref point. The index is left out on purpose: a
+    # harmless `git status` rewrites it.
+    for name, args in (("HEAD", ("rev-parse", "HEAD")), ("branch", ("symbolic-ref", "-q", "HEAD")),
+                       ("refs", ("for-each-ref", "--format=%(refname) %(objectname)"))):
+        r = git(root, *args)
+        if r.returncode == 0:
+            entries[f"<git state>{name}"] = hashlib.sha256(r.stdout.encode()).hexdigest()
     return entries, False
 
 
@@ -302,7 +317,8 @@ def extract_verdict(text):
 
 
 def git(cwd, *args):
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True)
+    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True,
+                          env={**os.environ, **GIT_ENV})
 
 
 def new_run_dir(verb, backend):

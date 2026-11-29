@@ -147,7 +147,12 @@ and a one-line command to throw the worktree away.
 
 - Gemini through `agy` cannot run shell commands in headless mode. It can read
   and edit files, but it cannot run your tests.
-- The OS sandbox for Kimi reviews exists on macOS only.
+- The OS sandbox for Kimi reviews exists on macOS only. It denies writes to
+  the reviewed folder and its git directories. It does not stop a reviewer
+  from writing elsewhere in your home folder, the same as when you run that
+  agent yourself.
+- The read-only check skips `node_modules`, `.venv`, `venv` and `__pycache__`
+  to stay fast, so a change inside those folders is not detected.
 - With `cursor` or `carbon-cursor` as the reviewer in a `loop`, you need
   `--trust-workspace`, because every loop runs in a new folder.
 - Gemini 4 Carbon took two to three minutes per call in my tests. I use it for
