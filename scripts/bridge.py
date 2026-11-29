@@ -213,8 +213,11 @@ def _file_id(path):
             h.update(chunk)
             left -= len(chunk)
         ident = ("sha256", h.hexdigest(), st.st_size, st.st_mode & 0o777)
-        # Past the cap the tail is not hashed, so size and mtime stand in.
-        return ident + (st.st_mtime_ns,) if st.st_size > HASH_CAP_BYTES else ident
+        if st.st_size > HASH_CAP_BYTES:
+            # The tail past the cap is not hashed. Inode and change time stand
+            # in for it: a normal user cannot set ctime back after a write.
+            ident += (st.st_mtime_ns, st.st_ctime_ns, st.st_ino)
+        return ident
     except OSError:
         return ("unreadable",)
     finally:
@@ -416,10 +419,19 @@ def extract_verdict(text):
 
 
 def git(cwd, *args):
-    # User and system git config are ignored (GIT_ENV), so the folder is
-    # named as safe explicitly instead of through the user's safe.directory.
-    safe = f"safe.directory={os.path.realpath(str(cwd))}"
-    return subprocess.run(["git", "-c", safe, "-C", str(cwd), *args], capture_output=True, text=True,
+    # The bridge's own git calls never run hooks or an fsmonitor program.
+    opts = ["-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor="]
+    # User and system git config are ignored (GIT_ENV), which also drops the
+    # user's safe.directory list. The folder is named as safe only when this
+    # user owns it and its git directories; otherwise git refuses, as it should.
+    real = os.path.realpath(str(cwd))
+    try:
+        owned = all(os.stat(p).st_uid == os.getuid() for p in [real] + git_dirs(real)[0])
+    except OSError:
+        owned = False
+    if owned:
+        opts += ["-c", f"safe.directory={real}"]
+    return subprocess.run(["git", *opts, "-C", str(cwd), *args], capture_output=True, text=True,
                           env={**os.environ, **GIT_ENV})
 
 
