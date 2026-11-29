@@ -9,6 +9,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -76,6 +77,18 @@ FAKES = {
         "    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)'])\n"
         "open(os.environ['PIDFILE'], 'w').write(str(child.pid))\n"
         "time.sleep(120)\n"
+    ),
+    "approve_with_high_finding.py": f"print({verdict_block('approve', FINDING.replace('medium', 'high'))!r})\n",
+    "leaves_a_child.py": (
+        "import os, subprocess, sys\n"
+        "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'])\n"
+        "open(os.environ['PIDFILE'], 'w').write(str(child.pid))\n"
+        f"print({verdict_block('approve')!r})\n"
+    ),
+    "slow_approve.py": f"import time\ntime.sleep(3)\nprint({verdict_block('approve')!r})\n",
+    "escaping_builder.py": (
+        "import os\nopen(os.path.join(os.environ['MAIN_REPO'], 'stats.py'), 'a').write('# escaped\\n')\n"
+        "print('Done, I edited stats.py')\n"
     ),
     "builder.py": "open('stats.py', 'a').write('# built\\n')\nprint('done')\n",
     "idle_builder.py": "print('nothing to do')\n",
@@ -286,18 +299,7 @@ class ReviewTests(BridgeCase):
             run_dir = bridge.new_run_dir("review", name)
             r = bridge.do_review(name, self.repo, "Review", 3, run_dir)
         self.assertEqual(r["status"], "timeout")
-        pid = int(pidfile.read_text())
-        deadline = time.time() + 5
-        alive = True
-        while alive and time.time() < deadline:
-            try:
-                os.kill(pid, 0)
-                time.sleep(0.2)
-            except ProcessLookupError:
-                alive = False
-        if alive:
-            os.kill(pid, signal.SIGKILL)
-        self.assertFalse(alive, "a child that ignored SIGTERM survived the timeout")
+        self.assert_gone(int(pidfile.read_text()), "a child that ignored SIGTERM survived the timeout")
 
     def test_busy_serialised_backend_gives_up_instead_of_hanging(self):
         import fcntl
@@ -312,18 +314,112 @@ class ReviewTests(BridgeCase):
                 r = bridge.do_review("rev-locked", self.repo, "Review", 1, run_dir)
         finally:
             held.close()
-        self.assertEqual((r["status"], r["exit_code"]), ("no_verdict", 75))
+        self.assertEqual((r["status"], r["exit_code"]), ("not_started", 75))
+        self.assertFalse(r["read_only_violated"])
         self.assertIn("busy", r["tail"])
         self.assertIn("another run", err.getvalue())
         # Once the other run is done, the same backend works.
         run_dir = bridge.new_run_dir("review", "rev-locked")
         self.assertEqual(bridge.do_review("rev-locked", self.repo, "Review", 30, run_dir)["status"], "ok")
 
+    def assert_gone(self, pid, why):
+        deadline, alive = time.time() + 5, True
+        while alive and time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+                time.sleep(0.2)
+            except ProcessLookupError:
+                alive = False
+        if alive:
+            os.kill(pid, signal.SIGKILL)
+        self.assertFalse(alive, why)
+
+    def test_approval_that_lists_a_high_finding_becomes_changes_requested(self):
+        r = self.review(self.fake("rev-soft", "approve_with_high_finding.py", "fam-b"))
+        self.assertEqual((r["status"], r["verdict"], r["verdict_adjusted"]), ("ok", "changes_requested", True))
+
+    def test_children_left_behind_after_a_normal_exit_are_stopped(self):
+        pidfile = self.tmp / "left.pid"
+        r = self.review(self.fake("rev-leaves", "leaves_a_child.py", "fam-b", env={"PIDFILE": str(pidfile)}))
+        self.assertEqual(r["status"], "ok")
+        self.assert_gone(int(pidfile.read_text()), "a child outlived a reviewer that had already exited")
+
+    def test_lock_wait_is_charged_to_the_time_limit(self):
+        import fcntl
+        import threading
+        path = str(self.fakes / "slow_approve.py")
+        bridge.BACKENDS["rev-queue"] = ("fam-b", lambda p, c, m: ([PY, path], {}), True, False)
+        self._added.append("rev-queue")
+        held = open(bridge.RUNS.parent / (os.path.basename(PY) + ".lock"), "w")
+        fcntl.flock(held, fcntl.LOCK_EX)
+        threading.Timer(2.0, held.close).start()   # the other run finishes after 2 s
+        run_dir = bridge.new_run_dir("review", "rev-queue")
+        began = time.time()
+        with contextlib.redirect_stderr(io.StringIO()):
+            r = bridge.do_review("rev-queue", self.repo, "Review", 4, run_dir)   # 2 s left for a 3 s agent
+        self.assertEqual(r["status"], "timeout")
+        self.assertLess(time.time() - began, 4 + bridge.TERM_GRACE_S)
+
+    def test_serial_lock_is_named_after_the_agent_not_the_sandbox(self):
+        seen = {}
+        real = bridge.run_agent
+        def spy(argv, *a, **k):
+            seen["argv0"], seen["lock_name"] = argv[0], k.get("lock_name")
+            return real(argv, *a, **k)
+        name = self.fake("kimi", "approve.py", "fam-b")   # a name in NEEDS_OS_SANDBOX
+        with mock.patch.object(bridge, "run_agent", spy), \
+             mock.patch.object(bridge, "sandbox_prefix", lambda cwd, also=(): ["env"]):
+            self.review(name)
+        self.assertEqual(seen["argv0"], "env")
+        self.assertEqual(seen["lock_name"], os.path.basename(PY))
+
+    def diff_prompt(self, cwd):
+        code, summary = self.cli("review", self.fake("rev-diff", "approve.py", "fam-b"),
+                                 "--diff", "--cwd", str(cwd), "--prompt", "Review")
+        self.assertEqual(code, 0, summary)
+        return (Path(summary["run_dir"]) / "review-prompt.txt").read_text(errors="replace")
+
+    def test_diff_describes_binary_files_instead_of_pasting_them(self):
+        (self.repo / "image.png").write_bytes(b"\x89PNG\x00\x00binary\x00")
+        prompt = self.diff_prompt(self.repo)
+        self.assertIn("image.png", prompt)
+        self.assertIn("binary file", prompt)
+        self.assertNotIn("\0", prompt)
+
+    def test_diff_survives_a_file_that_is_not_utf8(self):
+        (self.repo / "latin.txt").write_bytes("caf\xe9\n".encode("latin-1"))
+        self.git("add", "latin.txt")
+        self.git("commit", "-qm", "latin")
+        (self.repo / "latin.txt").write_bytes("caf\xe9 cr\xe8me\n".encode("latin-1"))
+        self.assertIn("latin.txt", self.diff_prompt(self.repo))
+
+    def test_diff_stays_inside_the_chosen_folder(self):
+        (self.repo / "sub").mkdir()
+        (self.repo / "sub" / "inside.txt").write_text("inside-marker\n")
+        (self.repo / "secret.txt").write_text("outside-marker\n")
+        prompt = self.diff_prompt(self.repo / "sub")
+        self.assertIn("inside-marker", prompt)
+        self.assertNotIn("outside-marker", prompt)
+
+    def test_lock_released_too_late_means_the_run_does_not_start(self):
+        import fcntl
+        import threading
+        path = str(self.fakes / "approve.py")
+        bridge.BACKENDS["rev-late"] = ("fam-b", lambda p, c, m: ([PY, path], {}), True, False)
+        self._added.append("rev-late")
+        held = open(bridge.RUNS.parent / (os.path.basename(PY) + ".lock"), "w")
+        fcntl.flock(held, fcntl.LOCK_EX)
+        threading.Timer(0.9, held.close).start()
+        run_dir = bridge.new_run_dir("review", "rev-late")
+        with contextlib.redirect_stderr(io.StringIO()):
+            r = bridge.do_review("rev-late", self.repo, "Review", 1, run_dir)
+        self.assertEqual(r["status"], "not_started")
+
     def test_missing_program_is_reported_not_raised(self):
         bridge.BACKENDS["rev-missing"] = ("fam-b", lambda p, c, m: (["no-such-agent-binary"], {}), False, False)
         self._added.append("rev-missing")
         r = self.review("rev-missing")
-        self.assertEqual((r["status"], r["exit_code"]), ("no_verdict", 127))
+        self.assertEqual((r["status"], r["exit_code"]), ("not_started", 127))
 
     def test_review_command_exit_code(self):
         code, summary = self.cli("review", self.fake("rev-cli", "approve.py", "fam-b"),
@@ -332,6 +428,129 @@ class ReviewTests(BridgeCase):
         code, _ = self.cli("review", self.fake("rev-cli-bad", "writing_reviewer.py", "fam-b"),
                            "--cwd", str(self.repo), "--prompt", "Review")
         self.assertEqual(code, 2)
+
+    def test_review_refuses_the_resolved_home_folder(self):
+        home_link = self.tmp / "home-link"
+        home_link.symlink_to(self.repo, target_is_directory=True)
+        backend = self.fake("rev-home", "approve.py", "fam-b")
+        with mock.patch.object(Path, "home", return_value=self.repo), \
+                mock.patch.object(bridge, "do_review") as review:
+            code, summary = self.cli("review", backend, "--cwd", str(home_link),
+                                     "--prompt", "Review", "--trust-workspace")
+        self.assertIn("home", str(code))
+        self.assertIn("--allow-home", str(code))
+        self.assertIsNone(summary)
+        review.assert_not_called()
+
+    def test_allow_home_lets_a_review_through(self):
+        backend = self.fake("rev-allow-home", "approve.py", "fam-b")
+        with mock.patch.object(Path, "home", return_value=self.repo):
+            code, summary = self.cli("review", backend, "--cwd", str(self.repo),
+                                     "--prompt", "Review", "--allow-home")
+        self.assertEqual((code, summary["status"]), (0, "ok"))
+
+    def test_review_refuses_the_filesystem_root(self):
+        backend = self.fake("rev-root", "approve.py", "fam-b")
+        with mock.patch.object(bridge, "do_review") as review:
+            code, summary = self.cli("review", backend, "--cwd", "/",
+                                     "--prompt", "Review")
+        self.assertIn("root", str(code))
+        self.assertIn("--allow-home", str(code))
+        self.assertIsNone(summary)
+        review.assert_not_called()
+
+    def test_diff_includes_staged_unstaged_and_untracked_content_without_changes(self):
+        tracked = self.repo / "stats.py"
+        tracked.write_text(tracked.read_text() + "# staged change\n")
+        self.git("add", "stats.py")
+        tracked.write_text(tracked.read_text() + "# unstaged change\n")
+        untracked = self.repo / "new notes.txt"
+        untracked.write_text("Untracked review context\n")
+        (self.repo / ".git" / "info" / "exclude").write_text("ignored.txt\n")
+        (self.repo / "ignored.txt").write_text("Ignored secret content\n")
+        status = self.git("status", "--porcelain")
+        index = (self.repo / ".git" / "index").read_bytes()
+        contents = {p: p.read_bytes() for p in (tracked, untracked, self.repo / "ignored.txt")}
+
+        code, summary = self.cli("review", self.fake("rev-diff", "approve.py", "fam-b"),
+                                 "--cwd", str(self.repo), "--prompt", "Review this change", "--diff")
+
+        self.assertEqual((code, summary["status"]), (0, "ok"))
+        prompt = (Path(summary["run_dir"]) / "review-prompt.txt").read_text()
+        self.assertIn("Review this change", prompt)
+        self.assertIn("diff --git a/stats.py b/stats.py", prompt)
+        self.assertIn("+# staged change", prompt)
+        self.assertIn("+# unstaged change", prompt)
+        self.assertIn("new notes.txt", prompt)
+        self.assertIn("Untracked review context", prompt)
+        self.assertNotIn("Ignored secret content", prompt)
+        self.assertEqual((self.repo / ".git" / "index").read_bytes(), index)
+        self.assertEqual({p: p.read_bytes() for p in contents}, contents)
+        self.assertEqual(self.git("status", "--porcelain"), status)
+
+    def test_diff_does_not_run_required_repository_filters(self):
+        (self.repo / ".gitattributes").write_text("stats.py filter=review-test\n")
+        self.git("add", ".gitattributes")
+        self.git("commit", "-qm", "add filter attribute before configuring its driver")
+        sentinel = self.repo / "filter-ran.txt"
+        driver = self.fakes / "filter.py"
+        driver.write_text(
+            "import sys\nfrom pathlib import Path\n"
+            f"Path({str(sentinel)!r}).write_text('filter executed')\n"
+            "if len(sys.argv) > 1:\n    sys.exit(1)\n"
+            "sys.stdout.buffer.write(sys.stdin.buffer.read())\n"
+        )
+        command = shlex.join([PY, str(driver)])
+        self.git("config", "filter.review-test.clean", command)
+        self.git("config", "filter.review-test.required", "true")
+        tracked = self.repo / "stats.py"
+        tracked.write_text(tracked.read_text() + "# review without invoking filters\n")
+        backend = self.fake("rev-diff-filter", "approve.py", "fam-b")
+
+        for kind in ("clean", "process"):
+            with self.subTest(filter=kind):
+                if kind == "process":
+                    self.git("config", "filter.review-test.process", command + " --process")
+                sentinel.unlink(missing_ok=True)
+                code, summary = self.cli("review", backend, "--cwd", str(self.repo),
+                                         "--prompt", "Review", "--diff")
+                self.assertFalse(sentinel.exists(), "review --diff executed a repository filter")
+                self.assertEqual(code, 0)
+                prompt = (Path(summary["run_dir"]) / "review-prompt.txt").read_text()
+                self.assertIn("+# review without invoking filters", prompt)
+
+    def test_diff_with_no_uncommitted_changes_stops_before_review(self):
+        (self.repo / ".git" / "info" / "exclude").write_text("ignored.txt\n")
+        (self.repo / "ignored.txt").write_text("This does not count as a change\n")
+        backend = self.fake("rev-diff-clean", "approve.py", "fam-b")
+        with mock.patch.object(bridge, "do_review") as review:
+            code, summary = self.cli("review", backend, "--cwd", str(self.repo),
+                                     "--prompt", "Review", "--diff")
+        self.assertIn("no uncommitted changes", str(code).lower())
+        self.assertIsNone(summary)
+        review.assert_not_called()
+
+    def test_diff_outside_a_git_repository_stops_before_review(self):
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        backend = self.fake("rev-diff-plain", "approve.py", "fam-b")
+        with mock.patch.object(bridge, "do_review") as review:
+            code, summary = self.cli("review", backend, "--cwd", str(plain),
+                                     "--prompt", "Review", "--diff")
+        self.assertIn("git repository", str(code))
+        self.assertIsNone(summary)
+        review.assert_not_called()
+
+    def test_diff_truncation_is_reported_in_the_saved_prompt(self):
+        (self.repo / "large.txt").write_text("x" * 1000 + "TAIL_MUST_BE_TRUNCATED\n")
+        backend = self.fake("rev-diff-truncated", "approve.py", "fam-b")
+        with mock.patch.object(bridge, "MAX_DIFF_CHARS", 200):
+            code, summary = self.cli("review", backend, "--cwd", str(self.repo),
+                                     "--prompt", "Review", "--diff")
+        self.assertEqual((code, summary["status"]), (0, "ok"))
+        prompt = (Path(summary["run_dir"]) / "review-prompt.txt").read_text()
+        self.assertIn("truncated", prompt)
+        self.assertNotIn("TAIL_MUST_BE_TRUNCATED", prompt)
 
 
 class DelegateTests(BridgeCase):
@@ -367,6 +586,23 @@ class DelegateTests(BridgeCase):
             code, s = self.cli("delegate", "cursor:gpt-5.2", "--cwd", str(self.repo), "--prompt", "x")
         self.assertEqual((code, s["status"]), (0, "changes_ready"))
         self.assertNotIn(":", s["branch"])
+
+    def test_builder_that_edits_the_main_checkout_is_reported(self):
+        name = self.fake("b-escapes", "escaping_builder.py", "fam-a", env={"MAIN_REPO": str(self.repo)})
+        code, s = self.cli("delegate", name, "--cwd", str(self.repo), "--prompt", "Do the task")
+        self.assertEqual((code, s["status"]), (2, "main_tree_changed"))
+        self.assertEqual(s["main_tree_changed"], ["stats.py"])
+
+    def test_existing_uncommitted_work_in_the_main_checkout_is_not_a_false_alarm(self):
+        (self.repo / "notes.txt").write_text("mine\n")
+        (self.repo / "stats.py").write_text("# my own edit\n")
+        code, s = self.delegate("builder.py")
+        self.assertEqual((code, s["status"], s["main_tree_changed"]), (0, "changes_ready", []))
+
+    def test_builder_is_told_where_to_work(self):
+        code, s = self.delegate("builder.py")
+        prompt = (Path(s["run_dir"]) / "build-prompt.txt").read_text()
+        self.assertIn(s["worktree"], prompt)
 
     def test_needs_a_git_repository(self):
         plain = self.tmp / "plain"

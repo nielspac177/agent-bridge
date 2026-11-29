@@ -32,7 +32,7 @@ import sys
 import time
 from pathlib import Path
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 RUNS = Path.home() / ".cache" / "agent-bridge" / "runs"
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".remember"}
@@ -212,21 +212,21 @@ BACKENDS = Backends({
     "cursor": ("cursor", _cursor("composer-2.5"), True, True),
     "grok": ("xai", _cursor("grok-4.7-high"), True, True),
     # Cursor-hosted models from vendors with no direct backend above.
-    "gpt-sol": ("openai", _cursor("gpt-5.6-sol-high"), True, False),
-    "gpt-terra": ("openai", _cursor("gpt-5.6-terra-high"), True, False),
-    "gpt-luna": ("openai", _cursor("gpt-5.6-luna-high"), True, False),
-    "deepseek": ("deepseek", _cursor("deepseek-v41-flash-1017-high"), True, False),
-    "muse-wonder": ("meta", _cursor("muse-wonder-1.0-high"), True, False),
+    "gpt-sol": ("openai", _cursor("gpt-5.6-sol-high"), True, True),
+    "gpt-terra": ("openai", _cursor("gpt-5.6-terra-high"), True, True),
+    "gpt-luna": ("openai", _cursor("gpt-5.6-luna-high"), True, True),
+    "deepseek": ("deepseek", _cursor("deepseek-v41-flash-1017-high"), True, True),
+    "muse-wonder": ("meta", _cursor("muse-wonder-1.0-high"), True, True),
     # Cursor-hosted models that overlap a direct backend, labelled cursor-*.
-    "cursor-claude": ("anthropic", _cursor("claude-opus-5-5-high"), True, False),
-    "cursor-fable": ("anthropic", _cursor("claude-fable-5-2-high"), True, False),
-    "cursor-sonnet": ("anthropic", _cursor("claude-sonnet-5-5-high"), True, False),
-    "cursor-codex": ("openai", _cursor("gpt-5.3-codex-high"), True, False),
-    "cursor-gemini": ("google", _cursor("gemini-4-neon-high"), True, False),
+    "cursor-claude": ("anthropic", _cursor("claude-opus-5-5-high"), True, True),
+    "cursor-fable": ("anthropic", _cursor("claude-fable-5-2-high"), True, True),
+    "cursor-sonnet": ("anthropic", _cursor("claude-sonnet-5-5-high"), True, True),
+    "cursor-codex": ("openai", _cursor("gpt-5.3-codex-high"), True, True),
+    "cursor-gemini": ("google", _cursor("gemini-4-neon-high"), True, True),
     "cursor-carbon": ("google", _cursor("gemini-4-carbon-high"), True, True),
-    "cursor-kimi": ("moonshot", _cursor("kimi-k3-high"), True, False),
-    "cursor-glm": ("zai", _cursor("glm-5.2-max"), True, False),
-    "cursor-muse": ("meta", _cursor("muse-spark-1.3-high"), True, False),
+    "cursor-kimi": ("moonshot", _cursor("kimi-k3-high"), True, True),
+    "cursor-glm": ("zai", _cursor("glm-5.2-max"), True, True),
+    "cursor-muse": ("meta", _cursor("muse-spark-1.3-high"), True, True),
     "codex": ("openai", _codex, False, True),
     "muse": ("meta", _muse, False, True),
     "qwen": ("alibaba", _qwen("qwen3.7-plus"), False, False),
@@ -396,68 +396,94 @@ def diff_fingerprints(a, b):
     }
 
 
-def run_agent(argv, env, cwd, timeout, run_dir, lock, tag=""):
+def _kill_group(pid, sig):
+    try:
+        os.killpg(pid, sig)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def run_agent(argv, env, cwd, timeout, run_dir, lock, tag="", lock_name=None, on_start=None):
+    """Run one agent. Returns a dict with "started": False when it never ran.
+
+    lock_name names the program to serialise (argv[0] may be a sandbox
+    wrapper). on_start is called once the run is certain to begin, after any
+    wait for the lock."""
     out_path, err_path = run_dir / f"stdout{tag}.txt", run_dir / f"stderr{tag}.txt"
-    lock_fh = None
+    name = lock_name or os.path.basename(argv[0])
+
+    def not_started(code, why, waited=0.0):
+        return {"started": False, "exit_code": code, "timed_out": False,
+                "duration_s": round(waited, 1), "stdout": "", "stderr": why}
+
+    lock_fh, waited = None, 0.0
     if lock:
-        # One run at a time for this program. Waiting counts against the same
-        # time limit, and the wait is announced, so a busy backend never looks
-        # like a hang.
-        lock_fh = open(RUNS.parent / f"{os.path.basename(argv[0])}.lock", "w")
-        waited, told = 0.0, False
+        # One run at a time for this program. The wait is announced and is
+        # charged to the same time limit, so a busy backend never looks like
+        # a hang and never doubles the limit.
+        lock_fh = open(RUNS.parent / f"{name}.lock", "w")
+        told = False
         while True:
             try:
                 fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError:
                 if not told:
-                    print(f"agent-bridge: another run is using {os.path.basename(argv[0])}; "
-                          f"waiting up to {timeout}s", file=sys.stderr, flush=True)
+                    print(f"agent-bridge: another run is using {name}; waiting up to {timeout}s",
+                          file=sys.stderr, flush=True)
                     told = True
                 if waited >= timeout:
                     lock_fh.close()
-                    return {"exit_code": 75, "timed_out": False, "duration_s": round(waited, 1), "stdout": "",
-                            "stderr": f"another agent-bridge run kept {os.path.basename(argv[0])} busy for "
-                                      f"{int(waited)}s; this run did not start"}
+                    return not_started(75, f"another agent-bridge run kept {name} busy for "
+                                           f"{int(waited)}s; this run did not start", waited)
                 time.sleep(0.5)
                 waited += 0.5
-    start = time.time()
-    timed_out = False
+    remaining = timeout - waited
+    if remaining <= 0:  # the wait used the whole limit
+        fcntl.flock(lock_fh, fcntl.LOCK_UN)
+        lock_fh.close()
+        return not_started(75, f"another agent-bridge run kept {name} busy for {int(waited)}s; "
+                               "no time was left to start this run", waited)
+    proc, timed_out, start = None, False, time.time()
     try:
         with open(out_path, "wb") as out, open(err_path, "wb") as err:
+            if on_start:
+                on_start()
             try:
                 proc = subprocess.Popen(
                     argv, cwd=cwd, env={**os.environ, **env}, stdin=subprocess.DEVNULL,
                     stdout=out, stderr=err, start_new_session=True,
                 )
             except OSError as exc:
-                return {"exit_code": 127, "timed_out": False, "duration_s": 0.0, "stdout": "",
-                        "stderr": f"could not start {argv[0]}: {exc}"}
+                return not_started(127, f"could not start {argv[0]}: {exc}")
             try:
-                proc.wait(timeout=timeout)
+                proc.wait(timeout=remaining)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                # TERM first, then KILL for the whole group no matter what:
-                # a child that ignores TERM must not outlive its parent.
-                for sig, grace in ((signal.SIGTERM, TERM_GRACE_S), (signal.SIGKILL, 5)):
-                    try:
-                        os.killpg(proc.pid, sig)
-                    except (ProcessLookupError, PermissionError):
-                        pass
-                    try:
-                        proc.wait(timeout=grace)
-                    except subprocess.TimeoutExpired:
-                        pass
-                    if sig == signal.SIGTERM:
-                        time.sleep(min(1.0, TERM_GRACE_S))
+                _kill_group(proc.pid, signal.SIGTERM)
+                try:
+                    proc.wait(timeout=TERM_GRACE_S)
+                except subprocess.TimeoutExpired:
+                    pass
     finally:
+        if proc is not None:
+            # The agent runs in its own session, so nothing else will stop it.
+            # Whatever happened (normal exit, timeout, Ctrl-C, an error here),
+            # no member of its process group may outlive this call: a leftover
+            # child could keep writing after the read-only check.
+            _kill_group(proc.pid, signal.SIGKILL)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
         if lock_fh:
             fcntl.flock(lock_fh, fcntl.LOCK_UN)
             lock_fh.close()
     return {
+        "started": True,
         "exit_code": proc.returncode,
         "timed_out": timed_out,
-        "duration_s": round(time.time() - start, 1),
+        "duration_s": round(time.time() - start + waited, 1),
         "stdout": out_path.read_text(errors="replace"),
         "stderr": err_path.read_text(errors="replace"),
     }
@@ -525,7 +551,8 @@ def git(cwd, *args):
         owned = False
     if owned:
         opts += ["-c", f"safe.directory={real}"]
-    return subprocess.run(["git", *opts, "-C", str(cwd), *args], capture_output=True, text=True,
+    return subprocess.run(["git", *opts, "-C", str(cwd), *args], capture_output=True,
+                          encoding="utf-8", errors="replace",
                           env={**os.environ, **GIT_ENV})
 
 
@@ -556,6 +583,7 @@ def do_review(backend, cwd, prompt, timeout, run_dir, tag="", protect=()):
     full = prompt + VERDICT_INSTRUCTIONS
     (run_dir / f"review-prompt{tag}.txt").write_text(full)
     argv, env = adapter(full, cwd, "review")
+    program = os.path.basename(argv[0])  # before any sandbox wrapper is added
     sandboxed = None
     if backend in NEEDS_OS_SANDBOX or backend.startswith("qwen:"):
         prefix = sandbox_prefix(cwd, protect)
@@ -569,14 +597,34 @@ def do_review(backend, cwd, prompt, timeout, run_dir, tag="", protect=()):
                     "read_only_unverified": True, "exit_code": None, "duration_s": 0,
                     "tail": f"{backend} has no read-only mode and no OS sandbox is available here. "
                             "Pick another reviewer or pass --allow-unsandboxed-reviewer."}
-    before, unverified_before = fingerprint(cwd)
-    res = run_agent(argv, env, cwd, timeout, run_dir, lock, f"-review{tag}")
+    snap = {}
+
+    def take_before():  # after any wait for the lock, so that wait is not blamed on the reviewer
+        snap["before"], snap["unverified"] = fingerprint(cwd)
+
+    res = run_agent(argv, env, cwd, timeout, run_dir, lock, f"-review{tag}",
+                    lock_name=program, on_start=take_before)
+    if not res["started"]:
+        return {"backend": backend, "family": family, "adapter_tested": tested,
+                "status": "not_started", "verdict": None, "findings": [],
+                "read_only_violated": False, "files_changed_by_reviewer": {},
+                "read_only_unverified": False, "os_sandboxed": sandboxed,
+                "exit_code": res["exit_code"], "duration_s": res["duration_s"],
+                "tail": res["stderr"][-1500:]}
     after, unverified_after = fingerprint(cwd)
-    truncated = unverified_before or unverified_after
-    changes = diff_fingerprints(before, after)
+    truncated = snap["unverified"] or unverified_after
+    changes = diff_fingerprints(snap["before"], after)
     violated = any(changes.values())
     text = extract_text(backend, res["stdout"])
     verdict = extract_verdict(text)
+    adjusted = False
+    if verdict and verdict["verdict"] == "approve" and any(
+            isinstance(f, dict) and str(f.get("severity", "")).lower() in ("high", "medium")
+            for f in verdict["findings"]):
+        # The reviewer was told to approve only without high or medium
+        # findings. If it listed some anyway, the findings win.
+        verdict["verdict"], adjusted = "changes_requested", True
+    failed_findings = verdict["findings"] if verdict else []
     if res["timed_out"]:
         status, verdict = "timeout", None
     elif res["exit_code"] != 0:
@@ -593,7 +641,9 @@ def do_review(backend, cwd, prompt, timeout, run_dir, tag="", protect=()):
     return {
         "backend": backend, "family": family, "adapter_tested": tested, "status": status,
         "verdict": verdict["verdict"] if verdict else None,
-        "findings": verdict["findings"] if verdict else [],
+        # Findings are kept for information even when the verdict is void.
+        "findings": verdict["findings"] if verdict else failed_findings,
+        "verdict_adjusted": adjusted,
         "read_only_violated": violated,
         "files_changed_by_reviewer": changes if violated else {},
         # Too many files, time budget spent or git state unreadable: the
@@ -626,11 +676,31 @@ def make_worktree(cwd, label):
     return repo, wt, branch, base
 
 
-def do_build(backend, wt, base, prompt, timeout, run_dir, tag=""):
+def main_tree_state(repo):
+    """What the user's own checkout looks like: branch, HEAD and every
+    uncommitted change. A builder must leave all of it alone."""
+    status = git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    diff = git(repo, "diff", "--no-ext-diff", "HEAD")
+    head = git(repo, "rev-parse", "HEAD", "--abbrev-ref", "HEAD")
+    digest = hashlib.sha256("\0".join((status.stdout, diff.stdout, head.stdout)).encode()).hexdigest()
+    return digest, {e[3:] for e in status.stdout.split("\0") if len(e) > 3}
+
+
+def do_build(backend, wt, base, prompt, timeout, run_dir, tag="", repo=None):
     family, adapter, lock, tested = BACKENDS[backend]
+    prompt += (f"\n\nWork only inside this folder: {wt}\nIt is a git worktree. Do not read or "
+               "edit the original repository it was created from, even if you can find its path.")
     (run_dir / f"build-prompt{tag}.txt").write_text(prompt)
     argv, env = adapter(prompt, wt, "delegate")
+    before = main_tree_state(repo) if repo else None
     res = run_agent(argv, env, wt, timeout, run_dir, lock, f"-build{tag}")
+    # A builder is pointed at the worktree, but nothing forces it to stay
+    # there: some agents follow the worktree back to the main checkout.
+    outside = []
+    if before:
+        after = main_tree_state(repo)
+        if after[0] != before[0]:
+            outside = sorted(before[1] ^ after[1]) or ["(tracked changes, branch or HEAD)"]
     # Everything is compared with the commit the worktree started from, so
     # work the builder committed itself still counts.
     add = git(wt, "add", "-A")
@@ -640,6 +710,7 @@ def do_build(backend, wt, base, prompt, timeout, run_dir, tag=""):
         "backend": backend, "family": family, "adapter_tested": tested,
         "timed_out": res["timed_out"], "exit_code": res["exit_code"],
         "duration_s": res["duration_s"], "git_error": git_error.strip(),
+        "main_tree_changed": outside,
         "diff_stat": git(wt, "diff", "--cached", "--stat", base).stdout,
         "diff": diff.stdout,
         "agent_said": (extract_text(backend, res["stdout"]).strip() or res["stderr"])[-1500:],
@@ -652,6 +723,10 @@ def build_problem(b):
         return "build_timeout"
     if b["git_error"]:
         return "git_failed"
+    if b.get("main_tree_changed"):
+        # The main checkout changed while the builder ran: the builder wrote
+        # outside its worktree, or someone edited the checkout meanwhile.
+        return "main_tree_changed"
     if b["exit_code"] != 0:
         return "builder_failed"  # crashed, logged out or not installed; see agent_said
     return None
@@ -669,9 +744,72 @@ def worktree_info(repo, wt, branch, run_dir, diff):
 
 
 # ------------------------------------------------------------------- commands
+def review_diff(cwd):
+    top = git(cwd, "rev-parse", "--show-toplevel")
+    if top.returncode != 0:
+        sys.exit("error: review --diff needs a git repository")
+    repo = Path(top.stdout.strip())
+    # Clean/process filters also run during a diff. Disable every configured
+    # driver for this invocation, without changing repository configuration.
+    filters = git(repo, "config", "--null", "--name-only", "--get-regexp",
+                  r"^filter\..*\.(clean|process|required)$")
+    if filters.returncode not in (0, 1):  # 1 means no matching configuration
+        sys.exit(f"error: could not read git filters: {filters.stderr.strip()}")
+    opts = ["--no-optional-locks"]  # do not refresh the user's index
+    drivers = {key.rsplit(".", 1)[0] for key in filters.stdout.split("\0") if key}
+    for driver in sorted(drivers):
+        for key, value in (("clean", ""), ("process", ""), ("required", "false")):
+            opts += ["-c", f"{driver}.{key}={value}"]
+    # Both commands run from cwd and are limited to it, so a repository that
+    # is larger than the chosen folder (a dotfiles repo at $HOME, a monorepo)
+    # never contributes files from outside that folder.
+    tracked = git(cwd, *opts, "diff", "--no-ext-diff", "--no-textconv",
+                  "--no-color", "HEAD", "--", ".")
+    untracked = git(cwd, "ls-files", "--others", "--exclude-standard", "-z")
+    for result in (tracked, untracked):
+        if result.returncode != 0:
+            sys.exit(f"error: could not read uncommitted changes: {result.stderr.strip()}")
+    diff = tracked.stdout
+    for name in untracked.stdout.split("\0"):
+        if not name or len(diff) > MAX_DIFF_CHARS:
+            continue
+        path = Path(cwd) / name
+        try:
+            if path.is_symlink():
+                content = os.readlink(path)
+            elif path.is_file():
+                with path.open("rb") as f:
+                    raw = f.read(MAX_DIFF_CHARS + 1)
+                if b"\0" in raw:  # 1. binary: describe it, never paste it
+                    content = f"[binary file, {path.stat().st_size} bytes, not shown]"
+                else:
+                    content = raw.decode("utf-8", errors="replace")
+            else:
+                sys.exit(f"error: cannot read untracked file {name!r}: not a regular file")
+        except OSError as exc:
+            sys.exit(f"error: could not read untracked file {name!r}: {exc}")
+        diff += f"\nUntracked file: {name}\n{content}\n"
+    if not diff:
+        sys.exit("error: no uncommitted changes to review")
+    if len(diff) > MAX_DIFF_CHARS:
+        diff = diff[:MAX_DIFF_CHARS] + "\n[diff truncated]"
+    return diff.replace("\0", "")  # a NUL cannot be passed on a command line
+
+
 def cmd_review(args):
+    cwd = Path(args.cwd).resolve()
+    if not args.allow_home:
+        if cwd == Path(cwd.anchor):
+            sys.exit("error: refusing to review the filesystem root; pass --allow-home to override")
+        if cwd == Path.home().resolve():
+            sys.exit("error: refusing to review your home directory; pass --allow-home to override. "
+                     "A whole-home review is misleading, and --trust-workspace trusts everything in it")
+    prompt = read_prompt(args)
+    if args.diff:
+        prompt += ("\n\nUncommitted changes against HEAD (including untracked files):\n\n```diff\n"
+                   + review_diff(cwd) + "\n```")
     run_dir = new_run_dir("review", args.backend)
-    r = do_review(args.backend, Path(args.cwd).resolve(), read_prompt(args), args.timeout, run_dir)
+    r = do_review(args.backend, cwd, prompt, args.timeout, run_dir)
     summary = {"verb": "review", **r, "run_dir": str(run_dir)}
     return finish(run_dir, summary, r["status"] == "ok" and not r["read_only_violated"]
                   and not r["read_only_unverified"])
@@ -681,7 +819,7 @@ def cmd_delegate(args):
     prompt = read_prompt(args)
     repo, wt, branch, base = make_worktree(args.cwd, args.backend)
     run_dir = new_run_dir("delegate", args.backend)
-    b = do_build(args.backend, wt, base, prompt, args.timeout, run_dir)
+    b = do_build(args.backend, wt, base, prompt, args.timeout, run_dir, repo=repo)
     diff = b.pop("diff")
     status = build_problem(b) or ("changes_ready" if diff.strip() else "no_changes")
     summary = {"verb": "delegate", "status": status, **b,
@@ -706,7 +844,7 @@ def cmd_loop(args):
     build_prompt = task
     for n in range(1, args.max_rounds + 1):
         tag = f"-r{n}"
-        b = do_build(builder, wt, base, build_prompt, args.timeout, run_dir, tag)
+        b = do_build(builder, wt, base, build_prompt, args.timeout, run_dir, tag, repo=repo)
         new_diff = b.pop("diff")
         entry = {"round": n, "build": b}
         rounds.append(entry)
@@ -807,6 +945,11 @@ def main():
         p.add_argument("--prompt-file")
         p.add_argument("--timeout", type=int, default=default_timeout,
                        help="seconds per agent run")
+        if verb == "review":
+            p.add_argument("--allow-home", action="store_true",
+                           help="allow reviewing your home directory or the filesystem root")
+            p.add_argument("--diff", action="store_true",
+                           help="append uncommitted changes against HEAD and nonignored untracked files")
         if verb in ("review", "loop"):
             p.add_argument("--trust-workspace", action="store_true",
                            help="let Cursor trust this folder (its workspace config may run)")

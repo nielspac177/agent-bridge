@@ -6,6 +6,47 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-11-29
+
+### Added
+
+- Every Cursor-hosted named backend has now been run for both review and
+  build.
+
+- `review --diff` includes staged and unstaged tracked changes against `HEAD`
+  and non-ignored untracked file contents in the prompt without modifying the
+  index or working tree. Appended changes are capped at `MAX_DIFF_CHARS` with
+  a truncation notice; missing repositories and clean trees are refused.
+
+- `review --diff` is limited to the chosen folder, describes binary files
+  instead of pasting them, and tolerates files that are not UTF-8.
+- Review results carry `verdict_adjusted`, and a new status `not_started` for
+  a run that never began (program missing, or the backend stayed busy).
+
+### Changed
+
+- Time spent waiting for a busy backend now counts against `--timeout`.
+- The before-snapshot of a review is taken when the agent actually starts, so
+  changes made while waiting in the queue are not blamed on the reviewer.
+
+### Fixed
+
+- A lock was named after the sandbox wrapper instead of the agent.
+- Run folders of two identical runs in the same second no longer collide.
+
+### Security
+
+- `review` refuses the resolved home directory and filesystem root before
+  starting an agent, unless `--allow-home` is passed.
+- Every process an agent started is killed when its run ends, including after
+  a normal exit, a timeout or Ctrl-C, so nothing keeps writing after the
+  read-only check.
+- An "approve" that lists high or medium findings is recorded as
+  `changes_requested`.
+- A builder that edits the main checkout instead of its worktree is detected
+  and reported as `main_tree_changed`. Builders are also told explicitly
+  which folder to work in.
+
 ## [0.1.0] - 2026-11-29
 
 First tagged version.
@@ -39,5 +80,6 @@ First tagged version.
 - The bridge's own git calls ignore user and system git config and never run
   hooks.
 
-[Unreleased]: https://github.com/nielspac177/agent-bridge/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/nielspac177/agent-bridge/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/nielspac177/agent-bridge/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/nielspac177/agent-bridge/releases/tag/v0.1.0

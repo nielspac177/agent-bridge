@@ -43,11 +43,20 @@ for hard or risky changes.
 ## review (read-only second opinion)
 
 1. Write the request to a file: what changed, what to look for, the diff or
-   the file paths. The reviewer cannot see this conversation.
+   the file paths. The reviewer cannot see this conversation. Choose a project
+   folder: the resolved home directory and filesystem root are refused unless
+   `--allow-home` is passed. A home-wide review gives misleading results, and
+   `--trust-workspace` would trust everything in it.
 2. `agent-bridge review <backend> --cwd <project> --prompt-file <file>`
+   Add `--diff` to append uncommitted changes against `HEAD`: a unified diff
+   of staged and unstaged tracked changes, plus non-ignored untracked file
+   contents. This requires a git repository and stops without running an
+   agent if there are no changes. It does not stage files or modify the index
+   or working tree. Appended changes are capped at `MAX_DIFF_CHARS` (60,000
+   characters), with a truncation notice.
 3. Read the JSON summary:
    - `status: ok`: use `verdict` and `findings`.
-   - `status: no_verdict`, `reviewer_failed` or `timeout`: the review did NOT happen. Read `tail`
+   - `status: no_verdict`, `reviewer_failed`, `not_started` or `timeout`: the review did NOT happen. Read `tail`
      (often a login error) and tell the user. Never treat it as approval.
    - `read_only_violated: true`: the reviewer changed the files listed in
      `files_changed_by_reviewer`. Stop and show the user.
@@ -79,6 +88,10 @@ back to the builder, for at most `--max-rounds` rounds. Final `status`:
 
 - `approved`: the reviewer approved. Still read `diff_patch` yourself.
 - `max_rounds_reached`: see `open_findings`.
+- `main_tree_changed`: the user's own checkout changed during the build. The
+  builder wrote outside its worktree, or the user edited meanwhile. Stop, show
+  the files in `main_tree_changed`, and do not use the patch until the user
+  has looked.
 - `builder_failed` (crashed, logged out or not installed; read `agent_said`),
   `git_failed`, `review_failed`, `review_unverifiable`, `build_timeout`,
   `build_made_no_changes`, `builder_changed_nothing_after_review`,

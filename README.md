@@ -39,7 +39,7 @@ agent-bridge review glm --cwd . --prompt "Review stats.py for correctness bugs."
 }
 ```
 
-Status: version 0.1.0, one maintainer, used daily on macOS. See
+Status: version 0.2.0, one maintainer, used daily on macOS. See
 [Limits](#limits) for what is not tested.
 
 ## Why
@@ -77,6 +77,26 @@ From inside an agent you can skip the commands and ask in plain language:
 "have GLM review this change" or "run a build and review loop with Kimi and
 Gemini". The bundled `SKILL.md` tells the agent how to call the bridge.
 
+## Reviewing uncommitted changes
+
+Add `--diff` to include uncommitted changes in the review prompt:
+
+```bash
+agent-bridge review glm --cwd . --diff --prompt "Review these changes for correctness bugs."
+```
+
+The folder must be inside a git repository. The prompt includes a unified
+diff against `HEAD` for staged and unstaged tracked changes, plus the contents
+of untracked files that are not ignored. This does not stage files or change
+your index or working tree. The appended changes are capped at 60,000
+characters (`MAX_DIFF_CHARS`), with a notice when truncated. If there are no
+uncommitted changes, the command stops before starting an agent.
+
+`review` refuses your home directory and the filesystem root after resolving
+symlinks. Choose a project folder, or pass `--allow-home` to override this
+guard. Reviewing a whole home folder gives misleading results, and
+`--trust-workspace` would trust everything in it.
+
 ## Agents
 
 | Name | Runs | Model | Review | Build |
@@ -90,12 +110,12 @@ Gemini". The bundled `SKILL.md` tells the agent how to call the bridge.
 | `muse` | `muse exec` | Muse Code default | ✅ | ✅ |
 | `cursor` | `cursor-agent -p` | Composer 2.5 | ✅ | ✅ |
 | `grok` | `cursor-agent -p` | Grok 4.7 | ✅ | ✅ |
-| `gpt-sol` `gpt-terra` `gpt-luna` | `cursor-agent -p` | GPT-5.6 Sol, Terra, Luna | ✅ | ➖ |
-| `deepseek` | `cursor-agent -p` | DeepSeek v4.1 Flash | ✅ | ➖ |
-| `muse-wonder` | `cursor-agent -p` | Muse Wonder 1.0 | ✅ | ➖ |
+| `gpt-sol` `gpt-terra` `gpt-luna` | `cursor-agent -p` | GPT-5.6 Sol, Terra, Luna | ✅ | ✅ |
+| `deepseek` | `cursor-agent -p` | DeepSeek v4.1 Flash | ✅ | ✅ |
+| `muse-wonder` | `cursor-agent -p` | Muse Wonder 1.0 | ✅ | ✅ |
 | `cursor-carbon` | `cursor-agent -p` | Gemini 4 Carbon | ✅ | ✅ |
-| `cursor-claude` `cursor-fable` `cursor-sonnet` | `cursor-agent -p` | Claude Opus 5.5, Fable 5.2, Sonnet 5.5 | ➖ | ➖ |
-| `cursor-codex` `cursor-gemini` `cursor-kimi` `cursor-glm` `cursor-muse` | `cursor-agent -p` | Same vendors as above, through Cursor | ➖ | ➖ |
+| `cursor-claude` `cursor-fable` `cursor-sonnet` | `cursor-agent -p` | Claude Opus 5.5, Fable 5.2, Sonnet 5.5 | ✅ | ✅ |
+| `cursor-codex` `cursor-gemini` `cursor-kimi` `cursor-glm` `cursor-muse` | `cursor-agent -p` | Same vendors as above, through Cursor | ✅ | ✅ |
 | `qwen` | `qwen -p` | Qwen 3.7 Plus (Alibaba Model Studio plan) | ➖ | ➖ |
 | `glm-fast` | `opencode run` | GLM-5.3-flash | ➖ | ➖ |
 
@@ -148,7 +168,9 @@ folder into the skills directory of every agent it finds (`~/.claude/skills`,
 - **Exit code 0 is never treated as approval.** Only the JSON block that ends
   the reviewer's answer counts. A verdict quoted earlier in the output is
   ignored. A reviewer that crashes, is logged out or exits with an error
-  reports `no_verdict` or `reviewer_failed`, whatever it printed.
+  reports `no_verdict` or `reviewer_failed`, whatever it printed. An
+  "approve" that lists high or medium findings is recorded as
+  `changes_requested`.
 - **A failed builder is reported as failed.** A non-zero exit ends the run with
   `builder_failed`, even when it left edits behind. Changes are measured from
   the commit the worktree started at, so work the builder committed still counts.
@@ -163,15 +185,27 @@ folder into the skills directory of every agent it finds (`~/.claude/skills`,
 - **Cursor does not trust a folder unless you say so.** Headless Cursor
   refuses a folder it has not seen. Pass `--trust-workspace` to allow it,
   knowing that the folder's Cursor config can then run.
-- **Builders never touch your working tree.** Uncommitted changes in your main
-  tree are not copied to the worktree, and the summary says when that applies.
-- **Every run has a time limit**, and Cursor runs one at a time.
+- **Builders are kept out of your working tree, and that is checked.** A
+  builder works in a separate worktree and is told to stay there. In testing,
+  one agent followed the worktree back to the main checkout and edited it, so
+  the bridge now compares your checkout before and after every build and
+  reports `main_tree_changed` with the files involved. Uncommitted changes in
+  your main tree are not copied to the worktree.
+- **Every run has a time limit**, and Cursor runs one at a time. Waiting for
+  a busy Cursor counts against the limit, and a run that never got its turn
+  reports `not_started`. When a run ends, every process the agent started is
+  killed.
 
 More detail, and how to report a problem, in [SECURITY.md](SECURITY.md).
 
 ## Limits
 
-- Everything marked ✅ was run on a six-line test file, not on a large project.
+- Every ✅ in the table comes from a six-line test file. On a real codebase
+  (this repository, about 900 lines with its test suite) I have run reviews
+  with `kimi`, `glm`, `gemini`, `muse`, `claude` and `codex`, which took 84 to
+  399 seconds, and one full `loop` with `codex` building and `kimi`
+  reviewing, which changed 5 files and was approved in one round. The other
+  agents have not been run on a real project.
 - Gemini through `agy` cannot run shell commands in headless mode. It can read
   and edit files, but it cannot run your tests.
 - The OS sandbox for Kimi, Muse and Qwen reviews exists on macOS only. It
