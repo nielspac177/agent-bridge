@@ -1,0 +1,37 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 190" width="640" height="190" role="img" aria-label="Build, review, fix loop">
+  <style>
+    .box { fill: none; stroke: #8b949e; stroke-width: 1.5; }
+    .lbl { font: 600 16px -apple-system, Segoe UI, Helvetica, Arial, sans-serif; fill: #8b949e; text-anchor: middle; }
+    .sub { font: 12px -apple-system, Segoe UI, Helvetica, Arial, sans-serif; fill: #8b949e; text-anchor: middle; opacity: .8; }
+    .wire { fill: none; stroke: #8b949e; stroke-width: 1.5; stroke-dasharray: 5 6; opacity: .7; }
+    .pulse { fill: #2f81f7; }
+    .ok { fill: #3fb950; }
+  </style>
+
+  <path class="wire" d="M 170 70 H 250 M 390 70 H 470 M 540 100 V 150 H 100 V 100">
+    <animate attributeName="stroke-dashoffset" from="22" to="0" dur="1.2s" repeatCount="indefinite"/>
+  </path>
+
+  <rect class="box" x="30" y="40" width="140" height="60" rx="10"/>
+  <text class="lbl" x="100" y="67">Build</text>
+  <text class="sub" x="100" y="86">agent A, own branch</text>
+
+  <rect class="box" x="250" y="40" width="140" height="60" rx="10"/>
+  <text class="lbl" x="320" y="67">Review</text>
+  <text class="sub" x="320" y="86">agent B, read-only</text>
+
+  <rect class="box" x="470" y="40" width="140" height="60" rx="10"/>
+  <text class="lbl" x="540" y="67">Verdict</text>
+  <text class="sub" x="540" y="86">JSON findings</text>
+
+  <text class="sub" x="320" y="172">changes requested: findings go back to the builder</text>
+
+  <circle class="pulse" r="6">
+    <animateMotion dur="5s" repeatCount="indefinite"
+      path="M 100 70 H 540 V 150 H 100 V 70"/>
+  </circle>
+
+  <circle class="ok" cx="596" cy="52" r="5">
+    <animate attributeName="opacity" values="0;0;1;1;0" keyTimes="0;0.45;0.5;0.9;1" dur="5s" repeatCount="indefinite"/>
+  </circle>
+</svg>
