@@ -1,0 +1,466 @@
+"""Tests for bridge.py. No real agent is called: every backend is a small
+fake script, so the suite runs offline in a few seconds.
+
+    python3 -m unittest discover -s tests -v
+"""
+import argparse
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import signal
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+_spec = importlib.util.spec_from_file_location("bridge", ROOT / "scripts" / "bridge.py")
+bridge = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(bridge)
+
+PY = sys.executable
+FENCE = "`" * 3
+GIT_ID = ["-c", "user.name=test", "-c", "user.email=test@example.invalid",
+          "-c", "commit.gpgsign=false", "-c", "core.hooksPath=" + os.devnull]
+_ENV_KEYS = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+_saved_env = {}
+
+
+def setUpModule():
+    # No test, and no fake agent started by a test, sees the developer's git
+    # configuration (signing, hooks, templates).
+    for key, value in _ENV_KEYS.items():
+        _saved_env[key] = os.environ.get(key)
+        os.environ[key] = value
+
+
+def tearDownModule():
+    for key, value in _saved_env.items():
+        if value is None:
+            os.environ.pop(key, None)
+        else:
+            os.environ[key] = value
+
+
+def verdict_block(verdict, findings="[]"):
+    return f'{FENCE}json\n{{"verdict": "{verdict}", "findings": {findings}}}\n{FENCE}'
+
+
+FINDING = '[{"severity": "medium", "file": "stats.py", "line": 1, "issue": "x", "fix": "y"}]'
+
+FAKES = {
+    "approve.py": f"print('Looks fine.')\nprint({verdict_block('approve')!r})\n",
+    "always_changes.py": f"print({verdict_block('changes_requested', FINDING)!r})\n",
+    "changes_then_approve.py": (
+        "import os\n"
+        "p = os.environ['COUNTER']\n"
+        "n = int(open(p).read()) if os.path.exists(p) else 0\n"
+        "open(p, 'w').write(str(n + 1))\n"
+        f"print({verdict_block('changes_requested', FINDING)!r} if n == 0 else {verdict_block('approve')!r})\n"
+    ),
+    "writing_reviewer.py": f"open('sneaky.txt', 'w').write('x')\nprint({verdict_block('approve')!r})\n",
+    "echo_then_fail.py": (
+        f"import sys\nprint('The diff says:')\nprint({verdict_block('approve')!r})\n"
+        "print('Authentication required; unable to perform review')\nsys.exit(1)\n"
+    ),
+    "approve_then_exit_1.py": f"import sys\nprint({verdict_block('approve')!r})\nsys.exit(1)\n",
+    "stubborn_child.py": (
+        "import os, signal, subprocess, sys, time\n"
+        "child = subprocess.Popen([sys.executable, '-c',\n"
+        "    'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(120)'])\n"
+        "open(os.environ['PIDFILE'], 'w').write(str(child.pid))\n"
+        "time.sleep(120)\n"
+    ),
+    "builder.py": "open('stats.py', 'a').write('# built\\n')\nprint('done')\n",
+    "idle_builder.py": "print('nothing to do')\n",
+    "failing_builder.py": (
+        "import sys\nopen('stats.py', 'a').write('# half\\n')\n"
+        "sys.stderr.write('not logged in\\n')\nsys.exit(1)\n"
+    ),
+    "committing_builder.py": (
+        "import subprocess\nopen('stats.py', 'a').write('# committed\\n')\n"
+        "subprocess.run(['git', '-c', 'user.name=t', '-c', 'user.email=t@example.invalid',"
+        " '-c', 'commit.gpgsign=false', 'commit', '-qam', 'wip'], check=True)\n"
+    ),
+}
+
+
+class BridgeCase(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(os.path.realpath(tempfile.mkdtemp(prefix="bridge-test-")))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self._runs = bridge.RUNS
+        bridge.RUNS = self.tmp / "logs" / "runs"
+        bridge.RUNS.mkdir(parents=True)
+        self.addCleanup(setattr, bridge, "RUNS", self._runs)
+        self._added = []
+        self.addCleanup(lambda: [bridge.BACKENDS.pop(k, None) for k in self._added])
+        fakes = self.tmp / "fakes"
+        fakes.mkdir()
+        for name, code in FAKES.items():
+            (fakes / name).write_text(code)
+        self.fakes = fakes
+        self.repo = self.tmp / "repo"
+        self.repo.mkdir()
+        (self.repo / "stats.py").write_text("def mean(xs):\n    return sum(xs) / len(xs)\n")
+        self.git("init", "-q", "-b", "main")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "init")
+
+    def git(self, *args):
+        return subprocess.run(["git", *GIT_ID, "-C", str(self.repo), *args],
+                              check=True, capture_output=True, text=True).stdout
+
+    def fake(self, name, script, family, env=None):
+        """Register a backend that runs one of the fake scripts."""
+        path = str(self.fakes / script)
+        bridge.BACKENDS[name] = (family, lambda prompt, cwd, mode: ([PY, path], dict(env or {})), False, False)
+        self._added.append(name)
+        return name
+
+    def cli(self, *argv):
+        """Run the command line; return (exit code, parsed summary or None)."""
+        out = io.StringIO()
+        old = sys.argv
+        sys.argv = ["agent-bridge", *argv]
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                bridge.main()
+            code = 0
+        except SystemExit as exc:
+            code = exc.code
+        finally:
+            sys.argv = old
+        text = out.getvalue().strip()
+        return code, (json.loads(text) if text.startswith("{") else None)
+
+    def review(self, backend):
+        run_dir = bridge.new_run_dir("review", backend)
+        return bridge.do_review(backend, self.repo, "Review stats.py", 60, run_dir)
+
+
+class VerdictTests(unittest.TestCase):
+    def test_final_block_is_the_verdict(self):
+        v = bridge.extract_verdict("Some prose.\n\n" + verdict_block("changes_requested", FINDING) + "\n")
+        self.assertEqual(v["verdict"], "changes_requested")
+        self.assertEqual(len(v["findings"]), 1)
+
+    def test_quoted_approval_followed_by_an_error_is_not_a_verdict(self):
+        text = "The diff contains:\n" + verdict_block("approve") + "\nAuthentication required"
+        self.assertIsNone(bridge.extract_verdict(text))
+
+    def test_last_of_two_blocks_wins(self):
+        text = verdict_block("approve") + "\nOn reflection:\n" + verdict_block("changes_requested")
+        self.assertEqual(bridge.extract_verdict(text)["verdict"], "changes_requested")
+
+    def test_indented_block_is_accepted(self):
+        text = f'Review.\n\n  {FENCE}json\n  {{"verdict": "approve", "findings": []}}\n  {FENCE}\n\n'
+        self.assertEqual(bridge.extract_verdict(text)["verdict"], "approve")
+
+    def test_bare_json_without_a_fence_is_rejected(self):
+        self.assertIsNone(bridge.extract_verdict('{"verdict": "approve", "findings": []}'))
+
+    def test_unknown_verdict_value_is_rejected(self):
+        self.assertIsNone(bridge.extract_verdict(verdict_block("looks good to me")))
+
+    def test_json_wrapped_answers_are_unwrapped(self):
+        wrapped = json.dumps({"type": "result", "result": "ok\n" + verdict_block("approve")})
+        self.assertEqual(bridge.extract_verdict(bridge.extract_text("cursor", wrapped))["verdict"], "approve")
+        events = json.dumps([{"type": "system"}, {"type": "result", "result": verdict_block("approve")}])
+        self.assertEqual(bridge.extract_verdict(bridge.extract_text("qwen", events))["verdict"], "approve")
+
+
+class FingerprintTests(BridgeCase):
+    def changed(self, action):
+        before, _ = bridge.fingerprint(self.repo)
+        action()
+        after, _ = bridge.fingerprint(self.repo)
+        diff = bridge.diff_fingerprints(before, after)
+        return diff["added"] + diff["removed"] + diff["modified"]
+
+    def test_untouched_folder_has_no_changes(self):
+        self.assertEqual(self.changed(lambda: None), [])
+
+    def test_git_status_is_not_a_change(self):
+        self.assertEqual(self.changed(lambda: self.git("status")), [])
+
+    def test_edit_with_same_size_is_detected(self):
+        target = self.repo / "stats.py"
+        self.assertIn("stats.py", self.changed(lambda: target.write_text(target.read_text().replace("mean", "mena"))))
+
+    def test_new_git_hook_is_detected(self):
+        hook = self.repo / ".git" / "hooks" / "pre-commit"
+        self.assertTrue(self.changed(lambda: hook.write_text("#!/bin/sh\n")))
+
+    def test_new_branch_is_detected(self):
+        self.assertIn("<git state>", self.changed(lambda: self.git("branch", "other")))
+
+    def test_retargeted_directory_link_is_detected(self):
+        (self.repo / "a").mkdir()
+        (self.repo / "b").mkdir()
+        os.symlink("a", self.repo / "link")
+
+        def retarget():
+            os.remove(self.repo / "link")
+            os.symlink("b", self.repo / "link")
+        self.assertIn("link", self.changed(retarget))
+
+    @unittest.skipUnless(hasattr(os, "mkfifo"), "needs mkfifo")
+    def test_fifo_does_not_block(self):
+        os.mkfifo(self.repo / "pipe")
+        entries, unverified = bridge.fingerprint(self.repo)
+        self.assertEqual(entries["pipe"][0], "special")
+        self.assertFalse(unverified)
+
+    def test_own_log_folder_is_skipped(self):
+        entries, _ = bridge.fingerprint(self.tmp)
+        self.assertFalse(any(k.startswith("logs") for k in entries))
+
+    def test_broken_git_pointer_is_unverified(self):
+        broken = self.tmp / "broken"
+        broken.mkdir()
+        (broken / ".git").write_text("garbage")
+        self.assertEqual(bridge.git_dirs(broken), ([], False))
+        self.assertTrue(bridge.fingerprint(broken)[1])
+
+    def test_folder_without_git_is_fine(self):
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        self.assertEqual(bridge.git_dirs(plain), ([], True))
+
+    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("sandbox-exec"), "macOS sandbox only")
+    def test_sandbox_blocks_writes_in_the_folder(self):
+        prefix = bridge.sandbox_prefix(self.repo)
+        # The profile itself must be valid: reading and writing elsewhere work.
+        self.assertEqual(subprocess.run(prefix + ["cat", str(self.repo / "stats.py")],
+                                        capture_output=True).returncode, 0)
+        outside = self.tmp / "outside.txt"
+        self.assertEqual(subprocess.run(prefix + ["touch", str(outside)], capture_output=True).returncode, 0)
+        self.assertTrue(outside.exists())
+        result = subprocess.run(prefix + ["touch", str(self.repo / "blocked.txt")], capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((self.repo / "blocked.txt").exists())
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can read anything")
+    def test_unreadable_hook_makes_the_check_unverified(self):
+        hook = self.repo / ".git" / "hooks" / "pre-commit"
+        hook.write_text("#!/bin/sh\n")
+        hook.chmod(0o200)
+        self.addCleanup(hook.chmod, 0o600)
+        self.assertTrue(bridge.fingerprint(self.repo)[1])
+
+
+class ReviewTests(BridgeCase):
+    def test_clean_review_reports_the_verdict(self):
+        r = self.review(self.fake("rev-ok", "approve.py", "fam-b"))
+        self.assertEqual((r["status"], r["verdict"]), ("ok", "approve"))
+        self.assertFalse(r["read_only_violated"])
+        self.assertFalse(r["read_only_unverified"])
+
+    def test_reviewer_that_writes_is_reported(self):
+        r = self.review(self.fake("rev-writes", "writing_reviewer.py", "fam-b"))
+        self.assertTrue(r["read_only_violated"])
+        self.assertIn("sneaky.txt", r["files_changed_by_reviewer"]["added"])
+
+    def test_failed_reviewer_is_not_an_approval(self):
+        r = self.review(self.fake("rev-fails", "echo_then_fail.py", "fam-b"))
+        self.assertEqual((r["status"], r["verdict"]), ("no_verdict", None))
+        self.assertIn("Authentication required", r["tail"])
+
+    def test_approval_from_a_reviewer_that_exits_with_error_does_not_count(self):
+        r = self.review(self.fake("rev-exit1", "approve_then_exit_1.py", "fam-b"))
+        self.assertEqual((r["status"], r["verdict"]), ("reviewer_failed", None))
+        code, s = self.cli("review", "rev-exit1", "--cwd", str(self.repo), "--prompt", "Review")
+        self.assertEqual(code, 2)
+
+    def test_timeout_kills_children_that_ignore_sigterm(self):
+        pidfile = self.tmp / "child.pid"
+        name = self.fake("rev-stubborn", "stubborn_child.py", "fam-b", env={"PIDFILE": str(pidfile)})
+        with mock.patch.object(bridge, "TERM_GRACE_S", 1):
+            run_dir = bridge.new_run_dir("review", name)
+            r = bridge.do_review(name, self.repo, "Review", 3, run_dir)
+        self.assertEqual(r["status"], "timeout")
+        pid = int(pidfile.read_text())
+        deadline = time.time() + 5
+        alive = True
+        while alive and time.time() < deadline:
+            try:
+                os.kill(pid, 0)
+                time.sleep(0.2)
+            except ProcessLookupError:
+                alive = False
+        if alive:
+            os.kill(pid, signal.SIGKILL)
+        self.assertFalse(alive, "a child that ignored SIGTERM survived the timeout")
+
+    def test_busy_serialised_backend_gives_up_instead_of_hanging(self):
+        import fcntl
+        path = str(self.fakes / "approve.py")
+        bridge.BACKENDS["rev-locked"] = ("fam-b", lambda p, c, m: ([PY, path], {}), True, False)
+        self._added.append("rev-locked")
+        held = open(bridge.RUNS.parent / (os.path.basename(PY) + ".lock"), "w")
+        fcntl.flock(held, fcntl.LOCK_EX)
+        try:
+            run_dir = bridge.new_run_dir("review", "rev-locked")
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                r = bridge.do_review("rev-locked", self.repo, "Review", 1, run_dir)
+        finally:
+            held.close()
+        self.assertEqual((r["status"], r["exit_code"]), ("no_verdict", 75))
+        self.assertIn("busy", r["tail"])
+        self.assertIn("another run", err.getvalue())
+        # Once the other run is done, the same backend works.
+        run_dir = bridge.new_run_dir("review", "rev-locked")
+        self.assertEqual(bridge.do_review("rev-locked", self.repo, "Review", 30, run_dir)["status"], "ok")
+
+    def test_missing_program_is_reported_not_raised(self):
+        bridge.BACKENDS["rev-missing"] = ("fam-b", lambda p, c, m: (["no-such-agent-binary"], {}), False, False)
+        self._added.append("rev-missing")
+        r = self.review("rev-missing")
+        self.assertEqual((r["status"], r["exit_code"]), ("no_verdict", 127))
+
+    def test_review_command_exit_code(self):
+        code, summary = self.cli("review", self.fake("rev-cli", "approve.py", "fam-b"),
+                                 "--cwd", str(self.repo), "--prompt", "Review")
+        self.assertEqual((code, summary["status"]), (0, "ok"))
+        code, _ = self.cli("review", self.fake("rev-cli-bad", "writing_reviewer.py", "fam-b"),
+                           "--cwd", str(self.repo), "--prompt", "Review")
+        self.assertEqual(code, 2)
+
+
+class DelegateTests(BridgeCase):
+    def delegate(self, script):
+        return self.cli("delegate", self.fake("b-" + script, script, "fam-a"),
+                        "--cwd", str(self.repo), "--prompt", "Do the task")
+
+    def test_changes_land_in_a_worktree_only(self):
+        code, s = self.delegate("builder.py")
+        self.assertEqual((code, s["status"]), (0, "changes_ready"))
+        self.assertIn("# built", Path(s["diff_patch"]).read_text())
+        self.assertNotIn("# built", (self.repo / "stats.py").read_text())
+        self.assertTrue(s["branch"].startswith("bridge/"))
+        self.assertNotEqual(Path(s["worktree"]), self.repo)
+
+    def test_work_the_builder_committed_still_counts(self):
+        code, s = self.delegate("committing_builder.py")
+        self.assertEqual(s["status"], "changes_ready")
+        self.assertIn("# committed", Path(s["diff_patch"]).read_text())
+
+    def test_failed_builder_is_reported_even_with_edits(self):
+        code, s = self.delegate("failing_builder.py")
+        self.assertEqual((code, s["status"]), (2, "builder_failed"))
+        self.assertIn("not logged in", s["agent_said"])
+
+    def test_no_changes(self):
+        code, s = self.delegate("idle_builder.py")
+        self.assertEqual((code, s["status"]), (2, "no_changes"))
+
+    def test_host_and_model_backend_gets_a_valid_branch(self):
+        path = str(self.fakes / "builder.py")
+        with mock.patch.dict(bridge.HOSTS, {"cursor": (lambda model: (lambda p, c, m: ([PY, path], {})), False, None)}):
+            code, s = self.cli("delegate", "cursor:gpt-5.2", "--cwd", str(self.repo), "--prompt", "x")
+        self.assertEqual((code, s["status"]), (0, "changes_ready"))
+        self.assertNotIn(":", s["branch"])
+
+    def test_needs_a_git_repository(self):
+        plain = self.tmp / "plain"
+        plain.mkdir()
+        code, _ = self.cli("delegate", self.fake("b-plain", "builder.py", "fam-a"),
+                           "--cwd", str(plain), "--prompt", "x")
+        self.assertIn("git repository", str(code))
+
+
+class LoopTests(BridgeCase):
+    def loop(self, reviewer_script, *extra, reviewer_family="fam-b"):
+        builder = self.fake("loop-builder", "builder.py", "fam-a")
+        reviewer = self.fake("loop-reviewer", reviewer_script, reviewer_family,
+                             env={"COUNTER": str(self.tmp / "counter")})
+        return self.cli("loop", builder, "--reviewer", reviewer, "--cwd", str(self.repo),
+                        "--prompt", "Do the task", *extra)
+
+    def test_fix_round_then_approval(self):
+        code, s = self.loop("changes_then_approve.py")
+        self.assertEqual((code, s["status"], s["rounds_run"]), (0, "approved", 2))
+        self.assertEqual(s["open_findings"], [])
+        self.assertEqual(s["rounds"][0]["review"]["verdict"], "changes_requested")
+        self.assertEqual(Path(s["diff_patch"]).read_text().count("+# built"), 2)
+
+    def test_stops_at_the_round_limit_with_open_findings(self):
+        code, s = self.loop("always_changes.py", "--max-rounds", "2")
+        self.assertEqual((code, s["status"], s["rounds_run"]), (2, "max_rounds_reached", 2))
+        self.assertEqual(len(s["open_findings"]), 1)
+
+    def test_reviewer_edits_stop_the_loop_and_stay_out_of_the_patch(self):
+        code, s = self.loop("writing_reviewer.py")
+        self.assertEqual((code, s["status"]), (2, "reviewer_modified_files"))
+        self.assertNotIn("sneaky", Path(s["diff_patch"]).read_text())
+
+    def test_failed_review_is_not_approval(self):
+        code, s = self.loop("echo_then_fail.py")
+        self.assertEqual((code, s["status"]), (2, "review_failed"))
+        code, s = self.loop("approve_then_exit_1.py")
+        self.assertEqual((code, s["status"]), (2, "review_failed"))
+
+    def test_failed_builder_keeps_its_partial_patch(self):
+        builder = self.fake("loop-bad-builder", "failing_builder.py", "fam-a")
+        reviewer = self.fake("loop-rev", "approve.py", "fam-b")
+        code, s = self.cli("loop", builder, "--reviewer", reviewer, "--cwd", str(self.repo), "--prompt", "x")
+        self.assertEqual((code, s["status"]), (2, "builder_failed"))
+        self.assertIn("# half", Path(s["diff_patch"]).read_text())
+
+    def test_same_family_is_refused(self):
+        code, s = self.loop("approve.py", reviewer_family="fam-a")
+        self.assertIn("same model family", str(code))
+        self.assertIsNone(s)
+
+    def test_round_limit_must_be_positive(self):
+        code, _ = self.loop("approve.py", "--max-rounds", "0")
+        self.assertIn("at least 1", str(code))
+
+
+class BackendNameTests(unittest.TestCase):
+    def test_host_and_model_form(self):
+        self.assertEqual(bridge.BACKENDS["cursor:gpt-5.2"][0], "openai")
+        self.assertEqual(bridge.BACKENDS["cursor:grok-4.7-high"][0], "xai")
+        self.assertEqual(bridge.model_family("zai-coding-plan/glm-5.3"), "zai")
+        self.assertTrue(bridge.model_family("brand-new-model").startswith("unknown:"))
+
+    def test_unknown_names_are_rejected(self):
+        for bad in ("nope", "cursor:", "nohost:model"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                bridge.backend_name(bad)
+
+    def test_every_named_backend_builds_a_command(self):
+        for name, (family, adapter, _lock, _tested) in bridge.BACKENDS.items():
+            for mode in ("review", "delegate"):
+                argv, env = adapter("prompt", Path("."), mode)
+                self.assertTrue(argv and all(isinstance(a, str) for a in argv), name)
+                self.assertIsInstance(env, dict)
+            self.assertTrue(family)
+
+    def test_reviewer_choice_with_everything_installed(self):
+        with mock.patch.object(bridge.shutil, "which", lambda name: "/fake/" + os.path.basename(name)):
+            self.assertEqual(bridge.pick_reviewer("anthropic"), "glm")
+            self.assertEqual(bridge.pick_reviewer("zai"), "kimi")
+            for family in {v[0] for v in bridge.BACKENDS.values()}:
+                picked = bridge.pick_reviewer(family)
+                self.assertIsNotNone(picked)
+                self.assertNotEqual(bridge.BACKENDS[picked][0], family)
+
+    def test_reviewer_choice_with_one_or_nothing_installed(self):
+        only_kimi = lambda name: "/fake/kimi" if os.path.basename(name) == "kimi" else None
+        with mock.patch.object(bridge.shutil, "which", only_kimi):
+            self.assertEqual(bridge.pick_reviewer("anthropic"), "kimi")
+            self.assertIsNone(bridge.pick_reviewer("moonshot"))
+        with mock.patch.object(bridge.shutil, "which", lambda name: None):
+            self.assertIsNone(bridge.pick_reviewer("anthropic"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -32,10 +32,13 @@ import sys
 import time
 from pathlib import Path
 
+__version__ = "0.1.0"
+
 RUNS = Path.home() / ".cache" / "agent-bridge" / "runs"
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".remember"}
 MAX_FILES = 50000
 MAX_DIFF_CHARS = 60000
+TERM_GRACE_S = 10
 HASH_CAP_BYTES = 64 * 1024 * 1024
 FINGERPRINT_BUDGET_S = 120
 
@@ -204,10 +207,26 @@ BACKENDS = Backends({
     "glm-fast": ("zai", _opencode("zai-coding-plan/glm-5.3-flash"), False, False),
     "kimi": ("moonshot", _kimi, False, True),
     "gemini": ("google", _agy("gemini-4-neon-high"), False, True),
-    "carbon": ("google", _agy("gemini-4-carbon-high"), False, True),
+    "carbon": ("google", _agy("gemini-4-carbon-high"), False, False),
     "carbon-cursor": ("google", _cursor("gemini-4-carbon-high"), True, True),
     "cursor": ("cursor", _cursor("composer-2.5"), True, True),
     "grok": ("xai", _cursor("grok-4.7-high"), True, True),
+    # Cursor-hosted models from vendors with no direct backend above.
+    "gpt-sol": ("openai", _cursor("gpt-5.6-sol-high"), True, False),
+    "gpt-terra": ("openai", _cursor("gpt-5.6-terra-high"), True, False),
+    "gpt-luna": ("openai", _cursor("gpt-5.6-luna-high"), True, False),
+    "deepseek": ("deepseek", _cursor("deepseek-v41-flash-1017-high"), True, False),
+    "muse-wonder": ("meta", _cursor("muse-wonder-1.0-high"), True, False),
+    # Cursor-hosted models that overlap a direct backend, labelled cursor-*.
+    "cursor-claude": ("anthropic", _cursor("claude-opus-5-5-high"), True, False),
+    "cursor-fable": ("anthropic", _cursor("claude-fable-5-2-high"), True, False),
+    "cursor-sonnet": ("anthropic", _cursor("claude-sonnet-5-5-high"), True, False),
+    "cursor-codex": ("openai", _cursor("gpt-5.3-codex-high"), True, False),
+    "cursor-gemini": ("google", _cursor("gemini-4-neon-high"), True, False),
+    "cursor-carbon": ("google", _cursor("gemini-4-carbon-high"), True, True),
+    "cursor-kimi": ("moonshot", _cursor("kimi-k3-high"), True, False),
+    "cursor-glm": ("zai", _cursor("glm-5.2-max"), True, False),
+    "cursor-muse": ("meta", _cursor("muse-spark-1.3-high"), True, False),
     "codex": ("openai", _codex, False, True),
     "muse": ("meta", _muse, False, True),
     "qwen": ("alibaba", _qwen("qwen3.7-plus"), False, False),
@@ -332,7 +351,7 @@ def fingerprint(root):
     dirs, ok = git_dirs(root)
     # A folder that could not be listed or a file that could not be read is a
     # blind spot, so the check is not complete.
-    unverified = (not ok) or bool(walk_errors) or any(v == ("unreadable",) for v in entries.values())
+    unverified = (not ok) or bool(walk_errors)
     for gd in dirs:
         sensitive = [os.path.join(gd, f) for f in ("config", "config.worktree", "packed-refs")]
         for sub in ("hooks", "info"):
@@ -352,6 +371,8 @@ def fingerprint(root):
             unverified = True
         state = "\n".join((head.stdout, branch.stdout, refs.stdout))
         entries["<git state>"] = hashlib.sha256(state.encode()).hexdigest()
+    if any(v == ("unreadable",) for v in entries.values()):
+        unverified = True  # a file or hook that cannot be read is a blind spot
     return entries, unverified
 
 
@@ -379,8 +400,27 @@ def run_agent(argv, env, cwd, timeout, run_dir, lock, tag=""):
     out_path, err_path = run_dir / f"stdout{tag}.txt", run_dir / f"stderr{tag}.txt"
     lock_fh = None
     if lock:
+        # One run at a time for this program. Waiting counts against the same
+        # time limit, and the wait is announced, so a busy backend never looks
+        # like a hang.
         lock_fh = open(RUNS.parent / f"{os.path.basename(argv[0])}.lock", "w")
-        fcntl.flock(lock_fh, fcntl.LOCK_EX)  # serialise this backend
+        waited, told = 0.0, False
+        while True:
+            try:
+                fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if not told:
+                    print(f"agent-bridge: another run is using {os.path.basename(argv[0])}; "
+                          f"waiting up to {timeout}s", file=sys.stderr, flush=True)
+                    told = True
+                if waited >= timeout:
+                    lock_fh.close()
+                    return {"exit_code": 75, "timed_out": False, "duration_s": round(waited, 1), "stdout": "",
+                            "stderr": f"another agent-bridge run kept {os.path.basename(argv[0])} busy for "
+                                      f"{int(waited)}s; this run did not start"}
+                time.sleep(0.5)
+                waited += 0.5
     start = time.time()
     timed_out = False
     try:
@@ -397,13 +437,19 @@ def run_agent(argv, env, cwd, timeout, run_dir, lock, tag=""):
                 proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
                 timed_out = True
-                for sig, grace in ((signal.SIGTERM, 10), (signal.SIGKILL, 5)):
+                # TERM first, then KILL for the whole group no matter what:
+                # a child that ignores TERM must not outlive its parent.
+                for sig, grace in ((signal.SIGTERM, TERM_GRACE_S), (signal.SIGKILL, 5)):
                     try:
                         os.killpg(proc.pid, sig)
+                    except (ProcessLookupError, PermissionError):
+                        pass
+                    try:
                         proc.wait(timeout=grace)
-                        break
-                    except (subprocess.TimeoutExpired, ProcessLookupError):
-                        continue
+                    except subprocess.TimeoutExpired:
+                        pass
+                    if sig == signal.SIGTERM:
+                        time.sleep(min(1.0, TERM_GRACE_S))
     finally:
         if lock_fh:
             fcntl.flock(lock_fh, fcntl.LOCK_UN)
@@ -484,7 +530,8 @@ def git(cwd, *args):
 
 
 def new_run_dir(verb, backend):
-    d = RUNS / f"{time.strftime('%Y%m%d-%H%M%S')}-{verb}-{backend}-{os.getpid()}"
+    safe = re.sub(r"[^A-Za-z0-9._-]+", "-", backend)[:60]
+    d = RUNS / f"{time.strftime('%Y%m%d-%H%M%S')}-{verb}-{safe}-{os.urandom(3).hex()}"
     d.mkdir(parents=True)
     return d
 
@@ -531,11 +578,18 @@ def do_review(backend, cwd, prompt, timeout, run_dir, tag="", protect=()):
     text = extract_text(backend, res["stdout"])
     verdict = extract_verdict(text)
     if res["timed_out"]:
-        status = "timeout"
+        status, verdict = "timeout", None
+    elif res["exit_code"] != 0:
+        # Whatever it printed, a reviewer that ended in error did not finish.
+        status, verdict = ("reviewer_failed" if verdict else "no_verdict"), None
     elif verdict is None:
         status = "no_verdict"  # includes auth failures and crashes
     else:
         status = "ok"
+    tail = ""
+    if verdict is None:  # say why: the error stream first when the reviewer failed
+        failed = res["exit_code"] not in (0, None)
+        tail = ((res["stderr"].strip() if failed else "") or text.strip() or res["stderr"].strip())[-1500:]
     return {
         "backend": backend, "family": family, "adapter_tested": tested, "status": status,
         "verdict": verdict["verdict"] if verdict else None,
@@ -547,7 +601,7 @@ def do_review(backend, cwd, prompt, timeout, run_dir, tag="", protect=()):
         "read_only_unverified": truncated,
         "os_sandboxed": sandboxed,
         "exit_code": res["exit_code"], "duration_s": res["duration_s"],
-        "tail": "" if verdict else (text.strip() or res["stderr"])[-1500:],
+        "tail": tail,
     }
 
 
@@ -559,7 +613,8 @@ def make_worktree(cwd, label):
     # Short names: Cursor derives a per-project folder name from the full
     # workspace path and fails with ENAMETOOLONG on long ones.
     short = f"{time.strftime('%m%d%H%M%S')}-{os.urandom(3).hex()}"
-    branch = f"bridge/{label}-{short}"
+    safe_label = re.sub(r"[^A-Za-z0-9._-]+", "-", label).strip("-.")[:40] or "agent"
+    branch = f"bridge/{safe_label}-{short}"
     wt = repo.parent / ".abw" / f"{repo.name[:24]}-{short}"
     wt.parent.mkdir(exist_ok=True)
     add = git(repo, "worktree", "add", "-b", branch, str(wt), "HEAD")
@@ -655,16 +710,16 @@ def cmd_loop(args):
         new_diff = b.pop("diff")
         entry = {"round": n, "build": b}
         rounds.append(entry)
+        previous, diff = diff, new_diff  # the patch on disk is always the latest state
         if build_problem(b):
             status = build_problem(b)
             break
         if not new_diff.strip():
             status = "build_made_no_changes"
             break
-        if n > 1 and new_diff == diff:
+        if n > 1 and new_diff == previous:
             status = "builder_changed_nothing_after_review"
             break
-        diff = new_diff
         shown = diff if len(diff) <= MAX_DIFF_CHARS else diff[:MAX_DIFF_CHARS] + "\n[diff truncated]"
         r = do_review(reviewer, wt, (
             "Another agent was given this task:\n\n" + task +
@@ -740,6 +795,7 @@ def cmd_pick(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--version", action="version", version=f"agent-bridge {__version__}")
     sub = ap.add_subparsers(dest="verb", required=True)
     for verb, fn, default_timeout in (("review", cmd_review, 600), ("delegate", cmd_delegate, 1800),
                                       ("loop", cmd_loop, 1800)):
@@ -768,7 +824,7 @@ def main():
     p.set_defaults(fn=cmd_models)
     p = sub.add_parser("pick-reviewer")
     p.add_argument("--builder", required=True,
-                   help="model family that wrote the code: anthropic, openai, google, zai, moonshot, cursor, xai, meta, alibaba")
+                   help="model family that wrote the code: anthropic, openai, google, zai, moonshot, cursor, xai, deepseek, meta, alibaba")
     p.set_defaults(fn=cmd_pick)
     args = ap.parse_args()
     global TRUST_WORKSPACE, ALLOW_UNSANDBOXED

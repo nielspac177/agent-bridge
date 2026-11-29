@@ -16,7 +16,13 @@ with the same arguments.
 
 ## Backends
 
-`glm` `kimi` `gemini` `carbon` `cursor` `grok` `carbon-cursor` `codex` `claude` `muse` `qwen` `glm-fast`
+Direct: `glm` `kimi` `gemini` `carbon` `codex` `claude` `muse` `qwen` `glm-fast`
+
+Through Cursor: `cursor` (Composer) `grok` `gpt-sol` `gpt-terra` `gpt-luna`
+`deepseek` `muse-wonder`, and `cursor-claude` `cursor-fable` `cursor-sonnet`
+`cursor-codex` `cursor-gemini` `cursor-carbon` `cursor-kimi` `cursor-glm`
+`cursor-muse` for vendors that also have a direct backend. Prefer the direct
+backend when both exist; it does not draw on Cursor credit.
 
 Any model offered by Cursor, Antigravity, OpenCode or Qwen also works as
 `<host>:<model-id>` (hosts: `cursor`, `agy`, `opencode`, `qwen`), for example
@@ -28,7 +34,7 @@ beyond the subscription.
 Run `agent-bridge doctor` to see which are installed. Never pick the backend
 that is the same model family as yourself: it adds little. Ask
 `agent-bridge pick-reviewer --builder <your family>` (anthropic, openai,
-google, zai, moonshot, cursor, xai, meta, alibaba) for a default.
+google, zai, moonshot, cursor, xai, deepseek, meta, alibaba) for a default.
 
 Speed, from small test runs: `kimi` and `glm` about 20 s, `gemini` and `codex`
 about 30 s, `cursor` about 45 s, `carbon` two to three minutes. Keep `carbon`
@@ -41,7 +47,7 @@ for hard or risky changes.
 2. `agent-bridge review <backend> --cwd <project> --prompt-file <file>`
 3. Read the JSON summary:
    - `status: ok`: use `verdict` and `findings`.
-   - `status: no_verdict` or `timeout`: the review did NOT happen. Read `tail`
+   - `status: no_verdict`, `reviewer_failed` or `timeout`: the review did NOT happen. Read `tail`
      (often a login error) and tell the user. Never treat it as approval.
    - `read_only_violated: true`: the reviewer changed the files listed in
      `files_changed_by_reviewer`. Stop and show the user.
