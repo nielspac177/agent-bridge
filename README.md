@@ -42,11 +42,23 @@ that you look at first.
 | `carbon` | `agy -p` | Gemini 4 Carbon | ✅ | ➖ |
 | `cursor` | `cursor-agent -p` | Composer 2.5 | ✅ | ✅ |
 | `carbon-cursor` | `cursor-agent -p` | Gemini 4 Carbon | ✅ | ✅ |
+| `grok` | `cursor-agent -p` | Grok 4.7 | ✅ | ✅ |
 | `codex` | `codex exec` | Codex default | ✅ | ✅ |
 | `claude` | `claude -p` | Claude Code default | ✅ | ✅ |
 | `muse` | `muse exec` | Muse Code default | ✅ | ✅ |
 | `qwen` | `qwen -p` | Qwen 3.7 Plus (Alibaba Model Studio plan) | ➖ | ➖ |
 | `glm-fast` | `opencode run` | GLM-5.3-flash | ➖ | ➖ |
+
+Any other model those CLIs offer works too, written as `<host>:<model-id>`:
+
+```bash
+agent-bridge models cursor            # list ids, e.g. cursor:kimi-k3-high
+agent-bridge review cursor:gpt-5.2 --trust-workspace --cwd . --prompt "..."
+agent-bridge review opencode:zai-coding-plan/glm-5.3-flash --cwd . --prompt "..."
+```
+
+Hosts are `cursor`, `agy`, `opencode` and `qwen`. These combinations are not
+individually tested.
 
 ✅ means I ran it on a small test repository in November 2026. ➖ means the
 adapter is written and I have not run it. These CLIs change their flags often,

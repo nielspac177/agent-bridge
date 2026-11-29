@@ -49,7 +49,7 @@ ALLOW_UNSANDBOXED = False
 
 # Backends with no read-only mode of their own. In review mode they run under
 # an OS sandbox that denies writes to the reviewed folder, or not at all.
-NEEDS_OS_SANDBOX = {"kimi", "qwen", "muse"}
+NEEDS_OS_SANDBOX = {"kimi", "qwen", "muse"}  # plus any "qwen:<model>"
 
 VERDICT_INSTRUCTIONS = """
 
@@ -151,7 +151,54 @@ def _claude(prompt, cwd, mode):
             "--permission-mode", perm], {}
 
 
-BACKENDS = {
+# Model-id prefixes -> model family, for names given as "<host>:<model>".
+FAMILY_BY_PREFIX = (
+    ("claude", "anthropic"), ("gpt", "openai"), ("codex", "openai"), ("o3", "openai"),
+    ("gemini", "google"), ("grok", "xai"), ("cursor-grok", "xai"), ("kimi", "moonshot"),
+    ("glm", "zai"), ("qwen", "alibaba"), ("muse", "meta"), ("composer", "cursor"),
+    ("minimax", "minimax"), ("deepseek", "deepseek"),
+)
+# Hosts that can run many models: "<host>:<model-id>" works as a backend name.
+HOSTS = {
+    # host: (adapter factory, serial_lock, command that lists its models)
+    "cursor": (_cursor, True, ["cursor-agent", "models"]),
+    "agy": (_agy, False, [_agy_bin(), "models"]),
+    "opencode": (_opencode, False, ["opencode", "models"]),
+    "qwen": (_qwen, False, None),
+}
+
+
+def model_family(model):
+    m = model.split("/")[-1].lower()
+    for prefix, family in FAMILY_BY_PREFIX:
+        if m.startswith(prefix):
+            return family
+    return "unknown:" + m  # unknown models never count as the same family
+
+
+class Backends(dict):
+    """Named backends, plus any "<host>:<model-id>" built on demand."""
+
+    def __missing__(self, name):
+        host, sep, model = name.partition(":")
+        if not sep or host not in HOSTS or not model:
+            raise KeyError(name)
+        factory, lock, _ = HOSTS[host]
+        return (model_family(model), factory(model), lock, False)
+
+
+def backend_name(name):
+    try:
+        BACKENDS[name]
+    except KeyError:
+        raise argparse.ArgumentTypeError(
+            f"unknown backend {name!r}. Use one of: {', '.join(sorted(BACKENDS))}, "
+            f"or <host>:<model-id> with host in {', '.join(sorted(HOSTS))} "
+            "(see `agent-bridge models`)") from None
+    return name
+
+
+BACKENDS = Backends({
     # name: (family, adapter, serial_lock, tested)
     "glm": ("zai", _opencode("zai-coding-plan/glm-5.3"), False, True),
     "glm-fast": ("zai", _opencode("zai-coding-plan/glm-5.3-flash"), False, False),
@@ -160,11 +207,12 @@ BACKENDS = {
     "carbon": ("google", _agy("gemini-4-carbon-high"), False, True),
     "carbon-cursor": ("google", _cursor("gemini-4-carbon-high"), True, True),
     "cursor": ("cursor", _cursor("composer-2.5"), True, True),
+    "grok": ("xai", _cursor("grok-4.7-high"), True, True),
     "codex": ("openai", _codex, False, True),
     "muse": ("meta", _muse, False, True),
     "qwen": ("alibaba", _qwen("qwen3.7-plus"), False, False),
     "claude": ("anthropic", _claude, False, True),
-}
+})
 
 # Key holding the answer for CLIs that wrap it in one JSON object.
 JSON_ANSWER_KEY = {"cursor-agent": "result", "agy": "response", "claude": "result", "qwen": "result"}
@@ -462,7 +510,7 @@ def do_review(backend, cwd, prompt, timeout, run_dir, tag="", protect=()):
     (run_dir / f"review-prompt{tag}.txt").write_text(full)
     argv, env = adapter(full, cwd, "review")
     sandboxed = None
-    if backend in NEEDS_OS_SANDBOX:
+    if backend in NEEDS_OS_SANDBOX or backend.startswith("qwen:"):
         prefix = sandbox_prefix(cwd, protect)
         sandboxed = prefix is not None
         if prefix:
@@ -666,6 +714,25 @@ def cmd_doctor(_args):
     return 0
 
 
+def cmd_models(args):
+    """List model ids usable as <host>:<model-id>."""
+    hosts = [args.host] if args.host else sorted(HOSTS)
+    for host in hosts:
+        cmd = HOSTS[host][2]
+        if not cmd or not shutil.which(cmd[0]):
+            continue
+        try:
+            out = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                                 stdin=subprocess.DEVNULL).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        for line in ANSI.sub("", out).splitlines():
+            token = line.strip().split(" ")[0].split("\t")[0]
+            if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*[0-9a-z]", token) and ("-" in token or "/" in token):
+                print(f"{host}:{token}")
+    return 0
+
+
 def cmd_pick(args):
     print(pick_reviewer(args.builder) or "none")
     return 0
@@ -677,7 +744,8 @@ def main():
     for verb, fn, default_timeout in (("review", cmd_review, 600), ("delegate", cmd_delegate, 1800),
                                       ("loop", cmd_loop, 1800)):
         p = sub.add_parser(verb)
-        p.add_argument("backend", choices=sorted(BACKENDS))
+        p.add_argument("backend", type=backend_name,
+                       help="a named backend or <host>:<model-id>; see `doctor` and `models`")
         p.add_argument("--cwd", default=".")
         p.add_argument("--prompt")
         p.add_argument("--prompt-file")
@@ -689,15 +757,18 @@ def main():
             p.add_argument("--allow-unsandboxed-reviewer", action="store_true",
                            help="allow a reviewer with no read-only mode when no OS sandbox exists")
         if verb == "loop":
-            p.add_argument("--reviewer", choices=sorted(BACKENDS))
+            p.add_argument("--reviewer", type=backend_name)
             p.add_argument("--max-rounds", type=int, default=2)
             p.add_argument("--review-timeout", type=int, default=600)
             p.add_argument("--allow-same-family", action="store_true")
         p.set_defaults(fn=fn)
     sub.add_parser("doctor").set_defaults(fn=cmd_doctor)
+    p = sub.add_parser("models", help="list model ids usable as <host>:<model-id>")
+    p.add_argument("host", nargs="?", choices=sorted(HOSTS))
+    p.set_defaults(fn=cmd_models)
     p = sub.add_parser("pick-reviewer")
     p.add_argument("--builder", required=True,
-                   help="model family that wrote the code: anthropic, openai, google, zai, moonshot, cursor, meta, alibaba")
+                   help="model family that wrote the code: anthropic, openai, google, zai, moonshot, cursor, xai, meta, alibaba")
     p.set_defaults(fn=cmd_pick)
     args = ap.parse_args()
     global TRUST_WORKSPACE, ALLOW_UNSANDBOXED

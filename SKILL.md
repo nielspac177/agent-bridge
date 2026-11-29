@@ -16,12 +16,19 @@ with the same arguments.
 
 ## Backends
 
-`glm` `kimi` `gemini` `carbon` `cursor` `carbon-cursor` `codex` `claude` `muse` `qwen` `glm-fast`
+`glm` `kimi` `gemini` `carbon` `cursor` `grok` `carbon-cursor` `codex` `claude` `muse` `qwen` `glm-fast`
+
+Any model offered by Cursor, Antigravity, OpenCode or Qwen also works as
+`<host>:<model-id>` (hosts: `cursor`, `agy`, `opencode`, `qwen`), for example
+`cursor:kimi-k3-high`. `agent-bridge models [host]` lists the ids. These are
+untested combinations; say so. Cursor-hosted models need `--trust-workspace`
+in a new folder, and models from other vendors inside Cursor may be billed
+beyond the subscription.
 
 Run `agent-bridge doctor` to see which are installed. Never pick the backend
 that is the same model family as yourself: it adds little. Ask
 `agent-bridge pick-reviewer --builder <your family>` (anthropic, openai,
-google, zai, moonshot, cursor, meta, alibaba) for a default.
+google, zai, moonshot, cursor, xai, meta, alibaba) for a default.
 
 Speed, from small test runs: `kimi` and `glm` about 20 s, `gemini` and `codex`
 about 30 s, `cursor` about 45 s, `carbon` two to three minutes. Keep `carbon`
