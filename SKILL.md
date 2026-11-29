@@ -1,6 +1,6 @@
 ---
 name: agent-bridge
-description: Ask another coding agent for a code review, hand it a coding task, or run an automatic build-review-fix loop between two agents. Backends - GLM-5.3 (OpenCode), Kimi, Gemini 4 Neon and Carbon (Antigravity CLI), Cursor Composer, Codex, Claude Code. Use when the user wants a second opinion from another model, a cross-model review, "que lo revise GLM/Kimi/Gemini/Cursor", to delegate a self-contained task, or a build and review loop.
+description: Ask another coding agent for a code review, hand it a coding task, or run an automatic build-review-fix loop between two agents. Backends - GLM-5.3 (OpenCode), Kimi, Gemini 4 Neon and Carbon (Antigravity CLI), Cursor Composer, Codex, Claude Code, Muse, Qwen (Alibaba). Use when the user wants a second opinion from another model, a cross-model review, "que lo revise GLM/Kimi/Gemini/Cursor", to delegate a self-contained task, or a build and review loop.
 ---
 
 # agent-bridge
@@ -16,12 +16,12 @@ with the same arguments.
 
 ## Backends
 
-`glm` `kimi` `gemini` `carbon` `cursor` `carbon-cursor` `codex` `claude` `glm-fast`
+`glm` `kimi` `gemini` `carbon` `cursor` `carbon-cursor` `codex` `claude` `muse` `qwen` `glm-fast`
 
 Run `agent-bridge doctor` to see which are installed. Never pick the backend
 that is the same model family as yourself: it adds little. Ask
 `agent-bridge pick-reviewer --builder <your family>` (anthropic, openai,
-google, zai, moonshot, cursor) for a default.
+google, zai, moonshot, cursor, meta, alibaba) for a default.
 
 Speed, from small test runs: `kimi` and `glm` about 20 s, `gemini` and `codex`
 about 30 s, `cursor` about 45 s, `carbon` two to three minutes. Keep `carbon`
@@ -66,9 +66,11 @@ back to the builder, for at most `--max-rounds` rounds. Final `status`:
 
 - `approved`: the reviewer approved. Still read `diff_patch` yourself.
 - `max_rounds_reached`: see `open_findings`.
-- `review_failed`, `build_timeout`, `build_made_no_changes`,
-  `builder_changed_nothing_after_review`, `reviewer_modified_files`: the loop
-  stopped early; read the last round and tell the user.
+- `builder_failed` (crashed, logged out or not installed; read `agent_said`),
+  `git_failed`, `review_failed`, `review_unverifiable`, `build_timeout`,
+  `build_made_no_changes`, `builder_changed_nothing_after_review`,
+  `reviewer_modified_files`: the loop stopped early; read the last round and
+  tell the user. `delegate` reports `builder_failed` and `git_failed` too.
 
 ## Rules
 

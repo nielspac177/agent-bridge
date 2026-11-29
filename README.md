@@ -44,6 +44,8 @@ that you look at first.
 | `carbon-cursor` | `cursor-agent -p` | Gemini 4 Carbon | ✅ | ✅ |
 | `codex` | `codex exec` | Codex default | ✅ | ✅ |
 | `claude` | `claude -p` | Claude Code default | ✅ | ✅ |
+| `muse` | `muse exec` | Muse Code default | ✅ | ✅ |
+| `qwen` | `qwen -p` | Qwen 3.7 Plus (Alibaba Model Studio plan) | ➖ | ➖ |
 | `glm-fast` | `opencode run` | GLM-5.3-flash | ➖ | ➖ |
 
 ✅ means I ran it on a small test repository in November 2026. ➖ means the
@@ -122,14 +124,18 @@ and a one-line command to throw the worktree away.
 
 ## Safety rules built in
 
-- **Exit code 0 is never treated as approval.** Only a parsed verdict counts.
-  A crashed or logged-out agent reports `no_verdict`.
+- **Exit code 0 is never treated as approval.** Only the JSON block that ends
+  the reviewer's answer counts. A verdict quoted earlier in the output is
+  ignored, and a crashed or logged-out agent reports `no_verdict`.
+- **A failed builder is reported as failed.** A non-zero exit ends the run with
+  `builder_failed`, even when it left edits behind. Changes are measured from
+  the commit the worktree started at, so work the builder committed still counts.
 - **Reviews are checked, not trusted.** The bridge hashes every file before
   and after a review, including the git config and hooks. If the reviewer
   changed anything, the summary says which files. If the folder has too many
   files to hash, the review is reported as unverified instead of passing.
-- **A reviewer with no read-only mode runs in an OS sandbox.** `kimi -p`
-  approves every action on its own, so on macOS the bridge runs it under
+- **A reviewer with no read-only mode runs in an OS sandbox.** `kimi`, `muse`
+  and `qwen` have no read-only flag, so on macOS the bridge runs them under
   `sandbox-exec` with writes to the reviewed folder denied. Where no sandbox
   exists the review is refused unless you pass `--allow-unsandboxed-reviewer`.
 - **Cursor does not trust a folder unless you say so.** Headless Cursor
@@ -147,7 +153,7 @@ and a one-line command to throw the worktree away.
 
 - Gemini through `agy` cannot run shell commands in headless mode. It can read
   and edit files, but it cannot run your tests.
-- The OS sandbox for Kimi reviews exists on macOS only. It denies writes to
+- The OS sandbox for Kimi, Muse and Qwen reviews exists on macOS only. It denies writes to
   the reviewed folder and its git directories. It does not stop a reviewer
   from writing elsewhere in your home folder, the same as when you run that
   agent yourself.

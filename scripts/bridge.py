@@ -36,6 +36,8 @@ RUNS = Path.home() / ".cache" / "agent-bridge" / "runs"
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".remember"}
 MAX_FILES = 50000
 MAX_DIFF_CHARS = 60000
+HASH_CAP_BYTES = 64 * 1024 * 1024
+FINGERPRINT_BUDGET_S = 120
 
 # The bridge's own git calls ignore user and system git config, so a config
 # planted outside the repository cannot change what they do.
@@ -47,7 +49,7 @@ ALLOW_UNSANDBOXED = False
 
 # Backends with no read-only mode of their own. In review mode they run under
 # an OS sandbox that denies writes to the reviewed folder, or not at all.
-NEEDS_OS_SANDBOX = {"kimi"}
+NEEDS_OS_SANDBOX = {"kimi", "qwen", "muse"}
 
 VERDICT_INSTRUCTIONS = """
 
@@ -124,6 +126,19 @@ def _kimi(prompt, cwd, mode):
     return ["kimi", "-p", prompt, "--output-format", "text"], {}
 
 
+def _qwen(model):
+    # Qwen Code, e.g. with an Alibaba Model Studio coding plan. It has no
+    # read-only flag, so reviews run under the OS sandbox.
+    def build(prompt, cwd, mode):
+        return ["qwen", "-p", prompt, "-m", model, "-o", "json"], {}
+    return build
+
+
+def _muse(prompt, cwd, mode):
+    # Muse Code. `muse exec` prints the answer on stdout, diagnostics on stderr.
+    return ["muse", "exec", "--workspace", str(cwd), prompt], {}
+
+
 def _codex(prompt, cwd, mode):
     sandbox = "read-only" if mode == "review" else "workspace-write"
     return ["codex", "exec", "--skip-git-repo-check", "--sandbox", sandbox,
@@ -146,11 +161,13 @@ BACKENDS = {
     "carbon-cursor": ("google", _cursor("gemini-4-carbon-high"), True, True),
     "cursor": ("cursor", _cursor("composer-2.5"), True, True),
     "codex": ("openai", _codex, False, True),
+    "muse": ("meta", _muse, False, True),
+    "qwen": ("alibaba", _qwen("qwen3.7-plus"), False, False),
     "claude": ("anthropic", _claude, False, True),
 }
 
 # Key holding the answer for CLIs that wrap it in one JSON object.
-JSON_ANSWER_KEY = {"cursor-agent": "result", "agy": "response", "claude": "result"}
+JSON_ANSWER_KEY = {"cursor-agent": "result", "agy": "response", "claude": "result", "qwen": "result"}
 
 
 def pick_reviewer(builder_family):
@@ -161,7 +178,7 @@ def pick_reviewer(builder_family):
     family, fastest first. You may prefer e.g. glm for long files (1M
     context), carbon for risky changes, or cursor for frontend.
     """
-    order = ["glm", "kimi", "gemini", "cursor", "codex", "carbon", "claude"]
+    order = ["glm", "kimi", "gemini", "muse", "codex", "cursor", "qwen", "carbon", "claude"]
     for name in order:
         if BACKENDS[name][0] != builder_family and shutil.which(_binary(name)):
             return name
@@ -175,44 +192,97 @@ def _binary(name):
 
 # --------------------------------------------------------------------------
 def _file_id(path):
-    """Content hash of a regular file. Never opens FIFOs, sockets or devices."""
+    """Content id of one file. Opens only regular files, never follows a
+    link, never blocks on a FIFO or device, and reads at most HASH_CAP_BYTES."""
     try:
         st = os.lstat(path)
         if stat.S_ISLNK(st.st_mode):
             return ("link", os.readlink(path))
-        if not stat.S_ISREG(st.st_mode):
-            return ("special", stat.S_IFMT(st.st_mode))
-        h = hashlib.sha256()
-        with open(path, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                h.update(chunk)
-        return ("sha256", h.hexdigest(), st.st_mode & 0o777)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return ("unreadable",)
+    try:
+        st = os.fstat(fd)  # the file actually opened, not the earlier lstat
+        if not stat.S_ISREG(st.st_mode):
+            return ("special", stat.S_IFMT(st.st_mode))
+        h, left = hashlib.sha256(), HASH_CAP_BYTES
+        while left > 0:
+            chunk = os.read(fd, min(1 << 20, left))
+            if not chunk:
+                break
+            h.update(chunk)
+            left -= len(chunk)
+        ident = ("sha256", h.hexdigest(), st.st_size, st.st_mode & 0o777)
+        # Past the cap the tail is not hashed, so size and mtime stand in.
+        return ident + (st.st_mtime_ns,) if st.st_size > HASH_CAP_BYTES else ident
+    except OSError:
+        return ("unreadable",)
+    finally:
+        os.close(fd)
 
 
 def git_dirs(root):
-    """Absolute git directories for root (the worktree's own and the shared one)."""
-    out = set()
-    for flag in ("--absolute-git-dir", "--git-common-dir"):
-        r = git(root, "rev-parse", flag)
-        if r.returncode == 0 and r.stdout.strip():
-            out.add(os.path.realpath(os.path.join(str(root), r.stdout.strip())))
-    return sorted(out)
+    """Git directories for root, found by reading .git directly (no git call,
+    so a broken or hostile git setup cannot hide them).
+
+    Returns (dirs, ok). ok is False when a .git entry exists but could not be
+    resolved; callers must then treat the check as unverified."""
+    cur = os.path.realpath(str(root))
+    while True:
+        dot = os.path.join(cur, ".git")
+        if os.path.lexists(dot):
+            break
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return [], True  # not a git repository
+        cur = parent
+    try:
+        if os.path.isdir(dot):
+            gd = os.path.realpath(dot)
+        else:
+            line = Path(dot).read_text().strip()
+            if not line.startswith("gitdir:"):
+                return [], False
+            gd = os.path.realpath(os.path.join(cur, line[len("gitdir:"):].strip()))
+        dirs = {gd}
+        common = os.path.join(gd, "commondir")
+        if os.path.isfile(common):
+            dirs.add(os.path.realpath(os.path.join(gd, Path(common).read_text().strip())))
+        if not all(os.path.isdir(d) for d in dirs):
+            return sorted(dirs), False
+        return sorted(dirs), True
+    except OSError:
+        return [], False
 
 
 def fingerprint(root):
     """Map of path -> content id for every file under root, plus the git
-    config and hooks, which can run code later. Returns (entries, truncated)."""
-    entries = {}
-    for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
+    config, hooks and refs, which can run code or redirect work later.
+
+    Returns (entries, unverified). unverified is True whenever the picture is
+    incomplete: too many files, time budget spent, or git state unreadable."""
+    entries, walk_errors = {}, []
+    deadline = time.time() + FINGERPRINT_BUDGET_S
+    own_logs = os.path.realpath(RUNS.parent)  # never fingerprint the bridge's own run logs
+    for dirpath, dirnames, filenames in os.walk(root, onerror=walk_errors.append):
+        keep = []
+        for d in sorted(dirnames):
+            p = os.path.join(dirpath, d)
+            if os.path.islink(p):  # os.walk does not descend into it; record where it points
+                entries[os.path.relpath(p, root)] = _file_id(p)
+            elif d not in SKIP_DIRS and os.path.realpath(p) != own_logs:
+                keep.append(d)
+        dirnames[:] = keep
         for fn in sorted(filenames):
             p = os.path.join(dirpath, fn)
             entries[os.path.relpath(p, root)] = _file_id(p)
-            if len(entries) >= MAX_FILES:
+            if len(entries) >= MAX_FILES or time.time() > deadline:
                 return entries, True
-    for gd in git_dirs(root):
+    dirs, ok = git_dirs(root)
+    # A folder that could not be listed or a file that could not be read is a
+    # blind spot, so the check is not complete.
+    unverified = (not ok) or bool(walk_errors) or any(v == ("unreadable",) for v in entries.values())
+    for gd in dirs:
         sensitive = [os.path.join(gd, f) for f in ("config", "config.worktree", "packed-refs")]
         for sub in ("hooks", "info"):
             d = os.path.join(gd, sub)
@@ -221,21 +291,27 @@ def fingerprint(root):
         for p in sensitive:
             if os.path.lexists(p):
                 entries["<git>" + p] = _file_id(p)
-    # Where HEAD and every ref point. The index is left out on purpose: a
-    # harmless `git status` rewrites it.
-    for name, args in (("HEAD", ("rev-parse", "HEAD")), ("branch", ("symbolic-ref", "-q", "HEAD")),
-                       ("refs", ("for-each-ref", "--format=%(refname) %(objectname)"))):
-        r = git(root, *args)
-        if r.returncode == 0:
-            entries[f"<git state>{name}"] = hashlib.sha256(r.stdout.encode()).hexdigest()
-    return entries, False
+    if dirs:
+        # Where HEAD and every ref point. The index is left out on purpose: a
+        # harmless `git status` rewrites it.
+        head = git(root, "rev-parse", "-q", "--verify", "HEAD")      # fails only in an empty repo
+        branch = git(root, "symbolic-ref", "-q", "HEAD")             # fails only when detached
+        refs = git(root, "for-each-ref", "--format=%(refname) %(objectname)")
+        if refs.returncode != 0:
+            unverified = True
+        state = "\n".join((head.stdout, branch.stdout, refs.stdout))
+        entries["<git state>"] = hashlib.sha256(state.encode()).hexdigest()
+    return entries, unverified
 
 
-def sandbox_prefix(cwd):
+def sandbox_prefix(cwd, also=()):
     """argv prefix that denies writes to cwd and its git dirs, or None."""
     if sys.platform != "darwin" or not shutil.which("sandbox-exec"):
         return None
-    paths = [os.path.realpath(str(cwd))] + git_dirs(cwd)
+    dirs, ok = git_dirs(cwd)
+    if not ok:
+        return None  # cannot tell what to protect: no sandbox, so the caller refuses
+    paths = [os.path.realpath(str(cwd))] + dirs + [os.path.realpath(str(p)) for p in also]
     rules = " ".join('(subpath "%s")' % p.replace("\\", "\\\\").replace('"', '\\"') for p in paths)
     return ["sandbox-exec", "-p", f"(version 1)(allow default)(deny file-write* {rules})"]
 
@@ -258,10 +334,14 @@ def run_agent(argv, env, cwd, timeout, run_dir, lock, tag=""):
     timed_out = False
     try:
         with open(out_path, "wb") as out, open(err_path, "wb") as err:
-            proc = subprocess.Popen(
-                argv, cwd=cwd, env={**os.environ, **env}, stdin=subprocess.DEVNULL,
-                stdout=out, stderr=err, start_new_session=True,
-            )
+            try:
+                proc = subprocess.Popen(
+                    argv, cwd=cwd, env={**os.environ, **env}, stdin=subprocess.DEVNULL,
+                    stdout=out, stderr=err, start_new_session=True,
+                )
+            except OSError as exc:
+                return {"exit_code": 127, "timed_out": False, "duration_s": 0.0, "stdout": "",
+                        "stderr": f"could not start {argv[0]}: {exc}"}
             try:
                 proc.wait(timeout=timeout)
             except subprocess.TimeoutExpired:
@@ -294,30 +374,52 @@ def extract_text(backend, stdout):
     key = JSON_ANSWER_KEY.get(os.path.basename(_binary(backend)))
     if key:
         try:
-            return str(json.loads(text.strip().splitlines()[-1]).get(key, text))
-        except (ValueError, IndexError, AttributeError):
+            try:
+                data = json.loads(text)                       # one object or an array of events
+            except ValueError:
+                data = json.loads(text.strip().splitlines()[-1])
+            if isinstance(data, list):
+                data = next(e for e in reversed(data) if isinstance(e, dict) and key in e)
+            return str(data.get(key, text))
+        except (ValueError, IndexError, AttributeError, StopIteration):
             return text
     return text
 
 
+FINAL_BLOCK = re.compile(r"```(?:json)?[ \t]*\n\s*(\{.*?\})\s*```\s*$", re.S)
+
+
 def extract_verdict(text):
-    """Last JSON object in the text that carries a valid 'verdict'."""
-    candidates = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.S)
-    candidates += re.findall(r"(\{[^{}]*\"verdict\".*\})", text, flags=re.S)
-    for raw in reversed(candidates):
-        try:
-            obj = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(obj, dict) and obj.get("verdict") in ("approve", "changes_requested"):
-            if not isinstance(obj.get("findings"), list):
-                obj["findings"] = []
-            return obj
+    """The verdict is the fenced JSON block that ENDS the answer.
+
+    A verdict-shaped object anywhere else (an echoed prompt, a quoted diff,
+    an example) is ignored, so a reviewer that printed one and then failed is
+    not read as an approval."""
+    text = text.rstrip()
+    m = None
+    for m in re.finditer(r"```(?:json)?[ \t]*\n", text):
+        pass                                   # m = opening fence of the last block
+    if m is None:
+        return None
+    tail = FINAL_BLOCK.match(text, m.start())
+    if not tail:
+        return None
+    try:
+        obj = json.loads(tail.group(1))
+    except ValueError:
+        return None
+    if isinstance(obj, dict) and obj.get("verdict") in ("approve", "changes_requested"):
+        if not isinstance(obj.get("findings"), list):
+            obj["findings"] = []
+        return obj
     return None
 
 
 def git(cwd, *args):
-    return subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True,
+    # User and system git config are ignored (GIT_ENV), so the folder is
+    # named as safe explicitly instead of through the user's safe.directory.
+    safe = f"safe.directory={os.path.realpath(str(cwd))}"
+    return subprocess.run(["git", "-c", safe, "-C", str(cwd), *args], capture_output=True, text=True,
                           env={**os.environ, **GIT_ENV})
 
 
@@ -342,14 +444,14 @@ def finish(run_dir, summary, ok):
 
 
 # ------------------------------------------------------------ building blocks
-def do_review(backend, cwd, prompt, timeout, run_dir, tag=""):
+def do_review(backend, cwd, prompt, timeout, run_dir, tag="", protect=()):
     family, adapter, lock, tested = BACKENDS[backend]
     full = prompt + VERDICT_INSTRUCTIONS
     (run_dir / f"review-prompt{tag}.txt").write_text(full)
     argv, env = adapter(full, cwd, "review")
     sandboxed = None
     if backend in NEEDS_OS_SANDBOX:
-        prefix = sandbox_prefix(cwd)
+        prefix = sandbox_prefix(cwd, protect)
         sandboxed = prefix is not None
         if prefix:
             argv = prefix + argv
@@ -360,9 +462,10 @@ def do_review(backend, cwd, prompt, timeout, run_dir, tag=""):
                     "read_only_unverified": True, "exit_code": None, "duration_s": 0,
                     "tail": f"{backend} has no read-only mode and no OS sandbox is available here. "
                             "Pick another reviewer or pass --allow-unsandboxed-reviewer."}
-    before, truncated = fingerprint(cwd)
+    before, unverified_before = fingerprint(cwd)
     res = run_agent(argv, env, cwd, timeout, run_dir, lock, f"-review{tag}")
-    after, _ = fingerprint(cwd)
+    after, unverified_after = fingerprint(cwd)
+    truncated = unverified_before or unverified_after
     changes = diff_fingerprints(before, after)
     violated = any(changes.values())
     text = extract_text(backend, res["stdout"])
@@ -379,7 +482,8 @@ def do_review(backend, cwd, prompt, timeout, run_dir, tag=""):
         "findings": verdict["findings"] if verdict else [],
         "read_only_violated": violated,
         "files_changed_by_reviewer": changes if violated else {},
-        # Too many files to fingerprint: the read-only check is incomplete.
+        # Too many files, time budget spent or git state unreadable: the
+        # read-only check is incomplete.
         "read_only_unverified": truncated,
         "os_sandboxed": sandboxed,
         "exit_code": res["exit_code"], "duration_s": res["duration_s"],
@@ -394,30 +498,48 @@ def make_worktree(cwd, label):
     repo = Path(top.stdout.strip())
     # Short names: Cursor derives a per-project folder name from the full
     # workspace path and fails with ENAMETOOLONG on long ones.
-    short = f"{time.strftime('%m%d%H%M%S')}-{os.getpid()}"
+    short = f"{time.strftime('%m%d%H%M%S')}-{os.urandom(3).hex()}"
     branch = f"bridge/{label}-{short}"
     wt = repo.parent / ".abw" / f"{repo.name[:24]}-{short}"
     wt.parent.mkdir(exist_ok=True)
     add = git(repo, "worktree", "add", "-b", branch, str(wt), "HEAD")
     if add.returncode != 0:
         sys.exit(f"error: could not create worktree: {add.stderr.strip()}")
-    return repo, wt, branch
+    base = git(wt, "rev-parse", "HEAD").stdout.strip()
+    if not base:
+        sys.exit("error: the repository has no commit to start from")
+    return repo, wt, branch, base
 
 
-def do_build(backend, wt, prompt, timeout, run_dir, tag=""):
+def do_build(backend, wt, base, prompt, timeout, run_dir, tag=""):
     family, adapter, lock, tested = BACKENDS[backend]
     (run_dir / f"build-prompt{tag}.txt").write_text(prompt)
     argv, env = adapter(prompt, wt, "delegate")
     res = run_agent(argv, env, wt, timeout, run_dir, lock, f"-build{tag}")
-    git(wt, "add", "-A")
+    # Everything is compared with the commit the worktree started from, so
+    # work the builder committed itself still counts.
+    add = git(wt, "add", "-A")
+    diff = git(wt, "diff", "--cached", base)
+    git_error = (add.stderr if add.returncode else "") + (diff.stderr if diff.returncode else "")
     return {
         "backend": backend, "family": family, "adapter_tested": tested,
         "timed_out": res["timed_out"], "exit_code": res["exit_code"],
-        "duration_s": res["duration_s"],
-        "diff_stat": git(wt, "diff", "--cached", "--stat", "HEAD").stdout,
-        "diff": git(wt, "diff", "--cached", "HEAD").stdout,
+        "duration_s": res["duration_s"], "git_error": git_error.strip(),
+        "diff_stat": git(wt, "diff", "--cached", "--stat", base).stdout,
+        "diff": diff.stdout,
         "agent_said": (extract_text(backend, res["stdout"]).strip() or res["stderr"])[-1500:],
     }
+
+
+def build_problem(b):
+    """Why a build cannot be used, or None."""
+    if b["timed_out"]:
+        return "build_timeout"
+    if b["git_error"]:
+        return "git_failed"
+    if b["exit_code"] != 0:
+        return "builder_failed"  # crashed, logged out or not installed; see agent_said
+    return None
 
 
 def worktree_info(repo, wt, branch, run_dir, diff):
@@ -442,11 +564,11 @@ def cmd_review(args):
 
 def cmd_delegate(args):
     prompt = read_prompt(args)
-    repo, wt, branch = make_worktree(args.cwd, args.backend)
+    repo, wt, branch, base = make_worktree(args.cwd, args.backend)
     run_dir = new_run_dir("delegate", args.backend)
-    b = do_build(args.backend, wt, prompt, args.timeout, run_dir)
+    b = do_build(args.backend, wt, base, prompt, args.timeout, run_dir)
     diff = b.pop("diff")
-    status = "timeout" if b.pop("timed_out") else ("changes_ready" if diff.strip() else "no_changes")
+    status = build_problem(b) or ("changes_ready" if diff.strip() else "no_changes")
     summary = {"verb": "delegate", "status": status, **b,
                **worktree_info(repo, wt, branch, run_dir, diff)}
     return finish(run_dir, summary, status == "changes_ready")
@@ -461,18 +583,20 @@ def cmd_loop(args):
     if BACKENDS[reviewer][0] == BACKENDS[builder][0] and not args.allow_same_family:
         sys.exit(f"error: {builder} and {reviewer} are the same model family; "
                  "pick another reviewer or pass --allow-same-family")
-    repo, wt, branch = make_worktree(args.cwd, f"loop-{builder}")
+    if args.max_rounds < 1:
+        sys.exit("error: --max-rounds must be at least 1")
+    repo, wt, branch, base = make_worktree(args.cwd, f"loop-{builder}")
     run_dir = new_run_dir("loop", f"{builder}-{reviewer}")
-    rounds, diff, status = [], "", "max_rounds_reached"
+    rounds, diff, status, open_findings = [], "", "max_rounds_reached", []
     build_prompt = task
     for n in range(1, args.max_rounds + 1):
         tag = f"-r{n}"
-        b = do_build(builder, wt, build_prompt, args.timeout, run_dir, tag)
+        b = do_build(builder, wt, base, build_prompt, args.timeout, run_dir, tag)
         new_diff = b.pop("diff")
         entry = {"round": n, "build": b}
         rounds.append(entry)
-        if b["timed_out"]:
-            status = "build_timeout"
+        if build_problem(b):
+            status = build_problem(b)
             break
         if not new_diff.strip():
             status = "build_made_no_changes"
@@ -486,9 +610,10 @@ def cmd_loop(args):
             "Another agent was given this task:\n\n" + task +
             "\n\nReview its changes for correctness and for whether they do the task. "
             "The changed files are in this folder. The full diff against the starting "
-            "point is:\n\n```diff\n" + shown + "\n```"), args.review_timeout, run_dir, tag)
+            "point is:\n\n```diff\n" + shown + "\n```"), args.review_timeout, run_dir, tag, protect=(repo,))
         entry["review"] = r
-        git(wt, "add", "-A")
+        # Nothing is staged here: whatever a reviewer wrote must not end up
+        # in the builder's patch.
         if r["status"] != "ok":
             status = "review_failed"
             break
@@ -498,6 +623,7 @@ def cmd_loop(args):
         if r["read_only_unverified"]:
             status = "review_unverifiable"
             break
+        open_findings = r["findings"]
         if r["verdict"] == "approve":
             status = "approved"
             break
@@ -509,10 +635,11 @@ def cmd_loop(args):
     summary = {
         "verb": "loop", "status": status, "builder": builder, "reviewer": reviewer,
         "rounds_run": len(rounds), "max_rounds": args.max_rounds,
-        "final_diff_stat": git(wt, "diff", "--cached", "--stat", "HEAD").stdout,
-        "open_findings": rounds[-1].get("review", {}).get("findings", []) if status != "approved" else [],
+        "final_diff_stat": git(wt, "diff", "--cached", "--stat", base).stdout,
+        # Findings of the last completed review, kept even if a later round stopped early.
+        "open_findings": [] if status == "approved" else open_findings,
         "rounds": rounds,
-        **worktree_info(repo, wt, branch, run_dir, git(wt, "diff", "--cached", "HEAD").stdout),
+        **worktree_info(repo, wt, branch, run_dir, diff),
     }
     return finish(run_dir, summary, status == "approved")
 
@@ -558,7 +685,7 @@ def main():
     sub.add_parser("doctor").set_defaults(fn=cmd_doctor)
     p = sub.add_parser("pick-reviewer")
     p.add_argument("--builder", required=True,
-                   help="model family that wrote the code: anthropic, openai, google, zai, moonshot, cursor")
+                   help="model family that wrote the code: anthropic, openai, google, zai, moonshot, cursor, meta, alibaba")
     p.set_defaults(fn=cmd_pick)
     args = ap.parse_args()
     global TRUST_WORKSPACE, ALLOW_UNSANDBOXED
