@@ -124,9 +124,17 @@ and a one-line command to throw the worktree away.
 
 - **Exit code 0 is never treated as approval.** Only a parsed verdict counts.
   A crashed or logged-out agent reports `no_verdict`.
-- **Reviews are checked, not trusted.** The bridge records size and
-  modification time of every file before and after a review. If the reviewer
-  changed anything, the summary says which files.
+- **Reviews are checked, not trusted.** The bridge hashes every file before
+  and after a review, including the git config and hooks. If the reviewer
+  changed anything, the summary says which files. If the folder has too many
+  files to hash, the review is reported as unverified instead of passing.
+- **A reviewer with no read-only mode runs in an OS sandbox.** `kimi -p`
+  approves every action on its own, so on macOS the bridge runs it under
+  `sandbox-exec` with writes to the reviewed folder denied. Where no sandbox
+  exists the review is refused unless you pass `--allow-unsandboxed-reviewer`.
+- **Cursor does not trust a folder unless you say so.** Headless Cursor
+  refuses a folder it has not seen. Pass `--trust-workspace` to allow it,
+  knowing that the folder's Cursor config can then run.
 - **Builders never touch your working tree.** They work in a separate
   worktree. Uncommitted changes in your main tree are not copied over, and the
   summary tells you when that applies.
@@ -139,8 +147,9 @@ and a one-line command to throw the worktree away.
 
 - Gemini through `agy` cannot run shell commands in headless mode. It can read
   and edit files, but it cannot run your tests.
-- `kimi -p` approves every action on its own. The file check is the only
-  read-only guard for that backend.
+- The OS sandbox for Kimi reviews exists on macOS only.
+- With `cursor` or `carbon-cursor` as the reviewer in a `loop`, you need
+  `--trust-workspace`, because every loop runs in a new folder.
 - Gemini 4 Carbon took two to three minutes per call in my tests. I use it for
   risky changes and a faster model for routine reviews.
 - A reviewer's finding is a claim. Check it against the code before acting.

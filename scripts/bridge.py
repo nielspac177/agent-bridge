@@ -20,6 +20,7 @@ kept under ~/.cache/agent-bridge/runs/.
 """
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -34,6 +35,15 @@ RUNS = Path.home() / ".cache" / "agent-bridge" / "runs"
 SKIP_DIRS = {".git", "node_modules", ".venv", "venv", "__pycache__", ".remember"}
 MAX_FILES = 50000
 MAX_DIFF_CHARS = 60000
+HASH_MAX_BYTES = 5 * 1024 * 1024
+
+# Set from command-line flags in main().
+TRUST_WORKSPACE = False
+ALLOW_UNSANDBOXED = False
+
+# Backends with no read-only mode of their own. In review mode they run under
+# an OS sandbox that denies writes to the reviewed folder, or not at all.
+NEEDS_OS_SANDBOX = {"kimi"}
 
 VERDICT_INSTRUCTIONS = """
 
@@ -68,8 +78,14 @@ def _cursor(model):
     def build(prompt, cwd, mode):
         argv = ["cursor-agent", "-p", "--output-format", "json",
                 "--workspace", str(cwd), "--model", model]
-        # --trust: headless runs refuse a folder Cursor has not seen before.
-        argv += ["--mode", "ask", "--trust"] if mode == "review" else ["--force"]
+        if mode == "review":
+            argv += ["--mode", "ask"]
+            # Headless Cursor refuses a folder it has not seen before. Trusting
+            # it lets workspace config run, so it is opt-in (--trust-workspace).
+            if TRUST_WORKSPACE:
+                argv.append("--trust")
+        else:
+            argv.append("--force")
         return argv + [prompt], {}
     return build
 
@@ -99,8 +115,8 @@ def _agy(model):
 
 
 def _kimi(prompt, cwd, mode):
-    # `kimi -p` auto-approves everything and rejects --plan; the fingerprint
-    # check is the only read-only guard for this backend.
+    # `kimi -p` auto-approves everything and rejects --plan, so reviews run
+    # under an OS sandbox (see NEEDS_OS_SANDBOX).
     return ["kimi", "-p", prompt, "--output-format", "text"], {}
 
 
@@ -154,21 +170,59 @@ def _binary(name):
 
 
 # --------------------------------------------------------------------------
+def _file_id(path):
+    """Content hash for normal files; size and mtime for very large ones."""
+    try:
+        st = os.lstat(path)
+        if os.path.islink(path):
+            return ("link", os.readlink(path))
+        if st.st_size > HASH_MAX_BYTES:
+            return ("big", st.st_size, st.st_mtime_ns)
+        with open(path, "rb") as fh:
+            return ("sha256", hashlib.sha256(fh.read()).hexdigest(), st.st_mode & 0o777)
+    except OSError:
+        return ("unreadable",)
+
+
+def git_dirs(root):
+    """Absolute git directories for root (the worktree's own and the shared one)."""
+    out = set()
+    for flag in ("--absolute-git-dir", "--git-common-dir"):
+        r = subprocess.run(["git", "-C", str(root), "rev-parse", flag], capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            out.add(os.path.realpath(os.path.join(str(root), r.stdout.strip())))
+    return sorted(out)
+
+
 def fingerprint(root):
-    """Map of relative path -> (size, mtime) for every file under root."""
+    """Map of path -> content id for every file under root, plus the git
+    config and hooks, which can run code later. Returns (entries, truncated)."""
     entries = {}
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = sorted(d for d in dirnames if d not in SKIP_DIRS)
         for fn in sorted(filenames):
             p = os.path.join(dirpath, fn)
-            try:
-                st = os.lstat(p)
-            except OSError:
-                continue
-            entries[os.path.relpath(p, root)] = (st.st_size, st.st_mtime_ns)
+            entries[os.path.relpath(p, root)] = _file_id(p)
             if len(entries) >= MAX_FILES:
                 return entries, True
+    for gd in git_dirs(root):
+        sensitive = [os.path.join(gd, "config")]
+        hooks = os.path.join(gd, "hooks")
+        if os.path.isdir(hooks):
+            sensitive += [os.path.join(hooks, f) for f in sorted(os.listdir(hooks))]
+        for p in sensitive:
+            if os.path.isfile(p) or os.path.islink(p):
+                entries["<git>" + p] = _file_id(p)
     return entries, False
+
+
+def sandbox_prefix(cwd):
+    """argv prefix that denies writes to cwd and its git dirs, or None."""
+    if sys.platform != "darwin" or not shutil.which("sandbox-exec"):
+        return None
+    paths = [os.path.realpath(str(cwd))] + git_dirs(cwd)
+    rules = " ".join('(subpath "%s")' % p.replace("\\", "\\\\").replace('"', '\\"') for p in paths)
+    return ["sandbox-exec", "-p", f"(version 1)(allow default)(deny file-write* {rules})"]
 
 
 def diff_fingerprints(a, b):
@@ -277,6 +331,19 @@ def do_review(backend, cwd, prompt, timeout, run_dir, tag=""):
     full = prompt + VERDICT_INSTRUCTIONS
     (run_dir / f"review-prompt{tag}.txt").write_text(full)
     argv, env = adapter(full, cwd, "review")
+    sandboxed = None
+    if backend in NEEDS_OS_SANDBOX:
+        prefix = sandbox_prefix(cwd)
+        sandboxed = prefix is not None
+        if prefix:
+            argv = prefix + argv
+        elif not ALLOW_UNSANDBOXED:
+            return {"backend": backend, "family": family, "adapter_tested": tested,
+                    "status": "refused_unsandboxed", "verdict": None, "findings": [],
+                    "read_only_violated": False, "files_changed_by_reviewer": {},
+                    "read_only_unverified": True, "exit_code": None, "duration_s": 0,
+                    "tail": f"{backend} has no read-only mode and no OS sandbox is available here. "
+                            "Pick another reviewer or pass --allow-unsandboxed-reviewer."}
     before, truncated = fingerprint(cwd)
     res = run_agent(argv, env, cwd, timeout, run_dir, lock, f"-review{tag}")
     after, _ = fingerprint(cwd)
@@ -296,7 +363,9 @@ def do_review(backend, cwd, prompt, timeout, run_dir, tag=""):
         "findings": verdict["findings"] if verdict else [],
         "read_only_violated": violated,
         "files_changed_by_reviewer": changes if violated else {},
-        "fingerprint_truncated": truncated,
+        # Too many files to fingerprint: the read-only check is incomplete.
+        "read_only_unverified": truncated,
+        "os_sandboxed": sandboxed,
         "exit_code": res["exit_code"], "duration_s": res["duration_s"],
         "tail": "" if verdict else (text.strip() or res["stderr"])[-1500:],
     }
@@ -351,7 +420,8 @@ def cmd_review(args):
     run_dir = new_run_dir("review", args.backend)
     r = do_review(args.backend, Path(args.cwd).resolve(), read_prompt(args), args.timeout, run_dir)
     summary = {"verb": "review", **r, "run_dir": str(run_dir)}
-    return finish(run_dir, summary, r["status"] == "ok" and not r["read_only_violated"])
+    return finish(run_dir, summary, r["status"] == "ok" and not r["read_only_violated"]
+                  and not r["read_only_unverified"])
 
 
 def cmd_delegate(args):
@@ -409,6 +479,9 @@ def cmd_loop(args):
         if r["read_only_violated"]:
             status = "reviewer_modified_files"
             break
+        if r["read_only_unverified"]:
+            status = "review_unverifiable"
+            break
         if r["verdict"] == "approve":
             status = "approved"
             break
@@ -455,6 +528,11 @@ def main():
         p.add_argument("--prompt-file")
         p.add_argument("--timeout", type=int, default=default_timeout,
                        help="seconds per agent run")
+        if verb in ("review", "loop"):
+            p.add_argument("--trust-workspace", action="store_true",
+                           help="let Cursor trust this folder (its workspace config may run)")
+            p.add_argument("--allow-unsandboxed-reviewer", action="store_true",
+                           help="allow a reviewer with no read-only mode when no OS sandbox exists")
         if verb == "loop":
             p.add_argument("--reviewer", choices=sorted(BACKENDS))
             p.add_argument("--max-rounds", type=int, default=2)
@@ -467,6 +545,9 @@ def main():
                    help="model family that wrote the code: anthropic, openai, google, zai, moonshot, cursor")
     p.set_defaults(fn=cmd_pick)
     args = ap.parse_args()
+    global TRUST_WORKSPACE, ALLOW_UNSANDBOXED
+    TRUST_WORKSPACE = getattr(args, "trust_workspace", False)
+    ALLOW_UNSANDBOXED = getattr(args, "allow_unsandboxed_reviewer", False)
     RUNS.mkdir(parents=True, exist_ok=True)
     sys.exit(args.fn(args))
 

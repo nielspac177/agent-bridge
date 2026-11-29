@@ -38,6 +38,11 @@ for hard or risky changes.
      (often a login error) and tell the user. Never treat it as approval.
    - `read_only_violated: true`: the reviewer changed the files listed in
      `files_changed_by_reviewer`. Stop and show the user.
+   - `read_only_unverified: true` or `status: refused_unsandboxed`: the
+     read-only guarantee could not be checked. Tell the user; do not add
+     `--allow-unsandboxed-reviewer` on your own.
+   - Cursor says "Workspace Trust Required": ask the user before re-running
+     with `--trust-workspace`. It lets that folder's Cursor config run.
 4. Check each finding against the code before acting on it. A finding is a
    claim, not a fact.
 
