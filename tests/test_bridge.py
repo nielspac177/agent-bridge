@@ -616,6 +616,36 @@ class DelegateTests(BridgeCase):
         self.assertEqual(code, 0, summary)
         self.assertFalse(marker.exists(), "a clean filter ran while building the diff")
 
+    def test_builder_that_stages_something_in_the_main_checkout_is_reported(self):
+        (self.repo / "notes.txt").write_text("mine\n")           # untracked, content will not change
+        script = self.fakes / "staging_builder.py"
+        script.write_text("import os, subprocess\n"
+                          "subprocess.run(['git', '-C', os.environ['MAIN_REPO'], 'add', 'notes.txt'], check=True)\n")
+        name = self.fake("b-stages", "staging_builder.py", "fam-a", env={"MAIN_REPO": str(self.repo)})
+        code, s = self.cli("delegate", name, "--cwd", str(self.repo), "--prompt", "Do the task")
+        self.assertEqual((code, s["status"]), (2, "main_tree_changed"))
+        self.assertIn("<git index>", s["main_tree_changed"])
+
+    def test_checkout_too_large_to_compare_fails_closed_unless_allowed(self):
+        for i in range(5):
+            (self.repo / f"extra{i}.txt").write_text("x\n")
+        with mock.patch.object(bridge, "MAX_FILES", 3):
+            code, s = self.delegate("builder.py")
+            self.assertEqual((code, s["status"]), (2, "main_tree_unverified"))
+            code, s = self.cli("delegate", self.fake("b-allowed", "builder.py", "fam-a"), "--cwd", str(self.repo),
+                               "--prompt", "Do the task", "--allow-unverified-main-tree")
+            self.assertEqual((code, s["status"]), (0, "changes_ready"))
+
+    def test_truncated_walk_still_compares_git_hooks(self):
+        for i in range(5):
+            (self.repo / f"extra{i}.txt").write_text("x\n")
+        with mock.patch.object(bridge, "MAX_FILES", 3):
+            before, _ = bridge.fingerprint(self.repo)
+            (self.repo / ".git" / "hooks" / "pre-push").write_text("#!/bin/sh\n")
+            after, unverified = bridge.fingerprint(self.repo)
+        self.assertTrue(unverified)
+        self.assertTrue(any("pre-push" in k for k in bridge.diff_fingerprints(before, after)["added"]))
+
     def test_existing_uncommitted_work_in_the_main_checkout_is_not_a_false_alarm(self):
         (self.repo / "notes.txt").write_text("mine\n")
         (self.repo / "stats.py").write_text("# my own edit\n")

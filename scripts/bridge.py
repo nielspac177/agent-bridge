@@ -49,6 +49,7 @@ GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
 # Set from command-line flags in main().
 TRUST_WORKSPACE = False
 ALLOW_UNSANDBOXED = False
+ALLOW_UNVERIFIED_MAIN = False
 
 # Backends with no read-only mode of their own. In review mode they run under
 # an OS sandbox that denies writes to the reviewed folder, or not at all.
@@ -332,6 +333,19 @@ def fingerprint(root):
     Returns (entries, unverified). unverified is True whenever the picture is
     incomplete: too many files, time budget spent, or git state unreadable."""
     entries, walk_errors = {}, []
+    # Git config, hooks and info first: they are few, they can run code, and
+    # they must be compared even if the file walk below is cut short.
+    dirs, ok = git_dirs(root)
+    for gd in dirs:
+        sensitive = [os.path.join(gd, f) for f in ("config", "config.worktree", "packed-refs")]
+        for sub in ("hooks", "info"):
+            d = os.path.join(gd, sub)
+            if os.path.isdir(d):
+                sensitive += [os.path.join(d, f) for f in sorted(os.listdir(d))]
+        for p in sensitive:
+            if os.path.lexists(p):
+                entries["<git>" + p] = _file_id(p)
+    truncated = False
     deadline = time.time() + FINGERPRINT_BUDGET_S
     own_logs = os.path.realpath(RUNS.parent)  # never fingerprint the bridge's own run logs
     for dirpath, dirnames, filenames in os.walk(root, onerror=walk_errors.append):
@@ -347,23 +361,19 @@ def fingerprint(root):
             p = os.path.join(dirpath, fn)
             entries[os.path.relpath(p, root)] = _file_id(p)
             if len(entries) >= MAX_FILES or time.time() > deadline:
-                return entries, True
-    dirs, ok = git_dirs(root)
-    # A folder that could not be listed or a file that could not be read is a
-    # blind spot, so the check is not complete.
-    unverified = (not ok) or bool(walk_errors)
-    for gd in dirs:
-        sensitive = [os.path.join(gd, f) for f in ("config", "config.worktree", "packed-refs")]
-        for sub in ("hooks", "info"):
-            d = os.path.join(gd, sub)
-            if os.path.isdir(d):
-                sensitive += [os.path.join(d, f) for f in sorted(os.listdir(d))]
-        for p in sensitive:
-            if os.path.lexists(p):
-                entries["<git>" + p] = _file_id(p)
+                truncated = True
+                break
+        if truncated:
+            break
+    unverified = (not ok) or bool(walk_errors) or truncated
     if dirs:
-        # Where HEAD and every ref point. The index is left out on purpose: a
-        # harmless `git status` rewrites it.
+        # What is staged: object ids and modes, which a plain `git status`
+        # does not change (it only refreshes cached file times).
+        staged = git(root, "ls-files", "--stage", "-z")
+        if staged.returncode != 0:
+            unverified = True
+        entries["<git index>"] = hashlib.sha256(staged.stdout.encode()).hexdigest()
+        # Where HEAD and every ref point.
         head = git(root, "rev-parse", "-q", "--verify", "HEAD")      # fails only in an empty repo
         branch = git(root, "symbolic-ref", "-q", "HEAD")             # fails only when detached
         refs = git(root, "for-each-ref", "--format=%(refname) %(objectname)")
@@ -740,6 +750,10 @@ def build_problem(b):
         # The main checkout changed while the builder ran: the builder wrote
         # outside its worktree, or someone edited the checkout meanwhile.
         return "main_tree_changed"
+    if b.get("main_tree_unverified") and not ALLOW_UNVERIFIED_MAIN:
+        # Too large or unreadable to compare fully, so "nothing changed" is
+        # not something the bridge can say. Opt in to accept that.
+        return "main_tree_unverified"
     if b["exit_code"] != 0:
         return "builder_failed"  # crashed, logged out or not installed; see agent_said
     return None
@@ -967,6 +981,9 @@ def main():
                            help="let Cursor trust this folder (its workspace config may run)")
             p.add_argument("--allow-unsandboxed-reviewer", action="store_true",
                            help="allow a reviewer with no read-only mode when no OS sandbox exists")
+        if verb in ("delegate", "loop"):
+            p.add_argument("--allow-unverified-main-tree", action="store_true",
+                           help="accept a build when your checkout is too large to compare fully")
         if verb == "loop":
             p.add_argument("--reviewer", type=backend_name)
             p.add_argument("--max-rounds", type=int, default=2)
@@ -982,7 +999,8 @@ def main():
                    help="model family that wrote the code: anthropic, openai, google, zai, moonshot, cursor, xai, deepseek, meta, alibaba")
     p.set_defaults(fn=cmd_pick)
     args = ap.parse_args()
-    global TRUST_WORKSPACE, ALLOW_UNSANDBOXED
+    global TRUST_WORKSPACE, ALLOW_UNSANDBOXED, ALLOW_UNVERIFIED_MAIN
+    ALLOW_UNVERIFIED_MAIN = getattr(args, "allow_unverified_main_tree", False)
     TRUST_WORKSPACE = getattr(args, "trust_workspace", False)
     ALLOW_UNSANDBOXED = getattr(args, "allow_unsandboxed_reviewer", False)
     RUNS.mkdir(parents=True, exist_ok=True)

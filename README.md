@@ -189,7 +189,9 @@ folder into the skills directory of every agent it finds (`~/.claude/skills`,
   builder works in a separate worktree and is told to stay there. In testing,
   one agent followed the worktree back to the main checkout and edited it, so
   the bridge now compares your checkout before and after every build and
-  reports `main_tree_changed` with the files involved. Uncommitted changes in
+  reports `main_tree_changed` with the files involved. A checkout too large
+  to compare (over 50,000 files) ends with `main_tree_unverified` unless you
+  pass `--allow-unverified-main-tree`. Uncommitted changes in
   your main tree are not copied to the worktree.
 - **Every run has a time limit**, and Cursor runs one at a time. Waiting for
   a busy Cursor counts against the limit, and a run that never got its turn

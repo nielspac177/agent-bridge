@@ -11,6 +11,10 @@ All notable changes to this project are recorded here. The format follows
 - The check that a builder left the main checkout alone now compares the
   content of every file, tracked or not, plus git config and hooks. Before, an
   edit to an already-untracked file or a new hook went unnoticed.
+- That check also covers what is staged, and it fails closed: if the checkout
+  is too large or unreadable to compare fully, the build ends with
+  `main_tree_unverified` unless `--allow-unverified-main-tree` is passed.
+- Git config and hooks are compared even when the file walk is cut short.
 - `review --diff` disables git filter drivers through the environment, so a
   driver whose name contains "=" can no longer slip past and run.
 

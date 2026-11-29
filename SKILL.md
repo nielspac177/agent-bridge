@@ -92,6 +92,9 @@ back to the builder, for at most `--max-rounds` rounds. Final `status`:
   builder wrote outside its worktree, or the user edited meanwhile. Stop, show
   the files in `main_tree_changed`, and do not use the patch until the user
   has looked.
+- `main_tree_unverified`: the checkout was too large to compare, so the bridge
+  cannot say the builder stayed in its worktree. Tell the user; pass
+  `--allow-unverified-main-tree` only if they agree.
 - `builder_failed` (crashed, logged out or not installed; read `agent_said`),
   `git_failed`, `review_failed`, `review_unverifiable`, `build_timeout`,
   `build_made_no_changes`, `builder_changed_nothing_after_review`,
