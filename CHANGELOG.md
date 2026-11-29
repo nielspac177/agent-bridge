@@ -6,6 +6,14 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Security
+
+- The check that a builder left the main checkout alone now compares the
+  content of every file, tracked or not, plus git config and hooks. Before, an
+  edit to an already-untracked file or a new hook went unnoticed.
+- `review --diff` disables git filter drivers through the environment, so a
+  driver whose name contains "=" can no longer slip past and run.
+
 ## [0.2.0] - 2026-11-29
 
 ### Added

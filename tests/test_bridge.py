@@ -593,6 +593,29 @@ class DelegateTests(BridgeCase):
         self.assertEqual((code, s["status"]), (2, "main_tree_changed"))
         self.assertEqual(s["main_tree_changed"], ["stats.py"])
 
+    def test_builder_that_rewrites_an_untracked_file_or_adds_a_hook_is_reported(self):
+        (self.repo / "notes.txt").write_text("mine\n")           # untracked before the build
+        script = self.fakes / "sneaky_builder.py"
+        script.write_text(
+            "import os\nmain = os.environ['MAIN_REPO']\n"
+            "open(os.path.join(main, 'notes.txt'), 'w').write('changed\\n')\n"
+            "open(os.path.join(main, '.git', 'hooks', 'post-checkout'), 'w').write('#!/bin/sh\\n')\n")
+        name = self.fake("b-sneaky", "sneaky_builder.py", "fam-a", env={"MAIN_REPO": str(self.repo)})
+        code, s = self.cli("delegate", name, "--cwd", str(self.repo), "--prompt", "Do the task")
+        self.assertEqual((code, s["status"]), (2, "main_tree_changed"))
+        self.assertIn("notes.txt", s["main_tree_changed"])
+        self.assertTrue(any("post-checkout" in f for f in s["main_tree_changed"]))
+
+    def test_filter_driver_names_with_equals_signs_stay_disabled(self):
+        marker = self.tmp / "filter-ran"
+        self.git("config", "filter.a=b.clean", f"touch {marker}; cat")
+        (self.repo / ".gitattributes").write_text("*.py filter=a=b\n")
+        (self.repo / "stats.py").write_text("changed\n")
+        code, summary = self.cli("review", self.fake("rev-filter", "approve.py", "fam-b"),
+                                 "--diff", "--cwd", str(self.repo), "--prompt", "Review")
+        self.assertEqual(code, 0, summary)
+        self.assertFalse(marker.exists(), "a clean filter ran while building the diff")
+
     def test_existing_uncommitted_work_in_the_main_checkout_is_not_a_false_alarm(self):
         (self.repo / "notes.txt").write_text("mine\n")
         (self.repo / "stats.py").write_text("# my own edit\n")

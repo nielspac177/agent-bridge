@@ -538,7 +538,7 @@ def extract_verdict(text):
     return None
 
 
-def git(cwd, *args):
+def git(cwd, *args, config=()):
     # The bridge's own git calls never run hooks or an fsmonitor program.
     opts = ["-c", "core.hooksPath=" + os.devnull, "-c", "core.fsmonitor="]
     # User and system git config are ignored (GIT_ENV), which also drops the
@@ -551,9 +551,15 @@ def git(cwd, *args):
         owned = False
     if owned:
         opts += ["-c", f"safe.directory={real}"]
+    env = {**os.environ, **GIT_ENV}
+    # Overrides go through GIT_CONFIG_KEY_n / GIT_CONFIG_VALUE_n, which take
+    # the key and the value separately, so a key containing "=" cannot be
+    # misread the way it can with `-c key=value`.
+    env["GIT_CONFIG_COUNT"] = str(len(config))
+    for i, (key, value) in enumerate(config):
+        env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"] = key, value
     return subprocess.run(["git", *opts, "-C", str(cwd), *args], capture_output=True,
-                          encoding="utf-8", errors="replace",
-                          env={**os.environ, **GIT_ENV})
+                          encoding="utf-8", errors="replace", env=env)
 
 
 def new_run_dir(verb, backend):
@@ -677,13 +683,17 @@ def make_worktree(cwd, label):
 
 
 def main_tree_state(repo):
-    """What the user's own checkout looks like: branch, HEAD and every
-    uncommitted change. A builder must leave all of it alone."""
-    status = git(repo, "status", "--porcelain=v1", "-z", "--untracked-files=all")
-    diff = git(repo, "diff", "--no-ext-diff", "HEAD")
-    head = git(repo, "rev-parse", "HEAD", "--abbrev-ref", "HEAD")
-    digest = hashlib.sha256("\0".join((status.stdout, diff.stdout, head.stdout)).encode()).hexdigest()
-    return digest, {e[3:] for e in status.stdout.split("\0") if len(e) > 3}
+    """Everything a builder must leave alone in the user's own checkout:
+    the content of every file (tracked or not), git config and hooks, and
+    which commit and branch the checkout is on.
+
+    The shared ref list is left out on purpose: the builder's own branch
+    lives in the same repository and is expected to move."""
+    entries, unverified = fingerprint(repo)
+    entries.pop("<git state>", None)
+    head = git(repo, "rev-parse", "HEAD", "--abbrev-ref", "HEAD").stdout
+    entries["<checkout>"] = hashlib.sha256(head.encode()).hexdigest()
+    return entries, unverified
 
 
 def do_build(backend, wt, base, prompt, timeout, run_dir, tag="", repo=None):
@@ -696,11 +706,12 @@ def do_build(backend, wt, base, prompt, timeout, run_dir, tag="", repo=None):
     res = run_agent(argv, env, wt, timeout, run_dir, lock, f"-build{tag}")
     # A builder is pointed at the worktree, but nothing forces it to stay
     # there: some agents follow the worktree back to the main checkout.
-    outside = []
+    outside, main_unverified = [], False
     if before:
         after = main_tree_state(repo)
-        if after[0] != before[0]:
-            outside = sorted(before[1] ^ after[1]) or ["(tracked changes, branch or HEAD)"]
+        delta = diff_fingerprints(before[0], after[0])
+        outside = sorted(delta["added"] + delta["removed"] + delta["modified"])
+        main_unverified = before[1] or after[1]
     # Everything is compared with the commit the worktree started from, so
     # work the builder committed itself still counts.
     add = git(wt, "add", "-A")
@@ -711,6 +722,8 @@ def do_build(backend, wt, base, prompt, timeout, run_dir, tag="", repo=None):
         "timed_out": res["timed_out"], "exit_code": res["exit_code"],
         "duration_s": res["duration_s"], "git_error": git_error.strip(),
         "main_tree_changed": outside,
+        # True when the main checkout was too large or unreadable to compare fully.
+        "main_tree_unverified": main_unverified,
         "diff_stat": git(wt, "diff", "--cached", "--stat", base).stdout,
         "diff": diff.stdout,
         "agent_said": (extract_text(backend, res["stdout"]).strip() or res["stderr"])[-1500:],
@@ -757,14 +770,13 @@ def review_diff(cwd):
         sys.exit(f"error: could not read git filters: {filters.stderr.strip()}")
     opts = ["--no-optional-locks"]  # do not refresh the user's index
     drivers = {key.rsplit(".", 1)[0] for key in filters.stdout.split("\0") if key}
-    for driver in sorted(drivers):
-        for key, value in (("clean", ""), ("process", ""), ("required", "false")):
-            opts += ["-c", f"{driver}.{key}={value}"]
+    overrides = [(f"{driver}.{key}", value) for driver in sorted(drivers)
+                 for key, value in (("clean", ""), ("process", ""), ("required", "false"))]
     # Both commands run from cwd and are limited to it, so a repository that
     # is larger than the chosen folder (a dotfiles repo at $HOME, a monorepo)
     # never contributes files from outside that folder.
     tracked = git(cwd, *opts, "diff", "--no-ext-diff", "--no-textconv",
-                  "--no-color", "HEAD", "--", ".")
+                  "--no-color", "HEAD", "--", ".", config=overrides)
     untracked = git(cwd, "ls-files", "--others", "--exclude-standard", "-z")
     for result in (tracked, untracked):
         if result.returncode != 0:
